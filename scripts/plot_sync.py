@@ -27,7 +27,6 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -154,13 +153,13 @@ def main():
             continue
         feat = json.loads(out_json.read_text(encoding="utf-8"))
         prof = ef.load_subject_profile(key[0])
-        w, h, fps = ef.load_video_info(kp_csv, video)
+        kp_df, w, h, fps, _ = ef.read_pose(kp_csv, video)     # 特徴量と同じ読み方（コマの間隔が一定でなければ並べ直す）
         if not w or not prof.get("height_cm"):
             print(f"  [SKIP] {key}: 動画の大きさか身長がありません")
             continue
         out_png = OUT_DIR / f"{key[0]}_{key[1]}_set{set_no:02d}.png"
         imu_df, _ = ef.read_imu(imu_csv, ef.data_root_of(meta_json))    # 特徴量と同じ読み方（校正があれば当てはめる）
-        r = plot_one(key, feat, pd.read_csv(kp_csv), w, h, fps, imu_df, prof["height_cm"],
+        r = plot_one(key, feat, kp_df, w, h, fps, imu_df, prof["height_cm"],
                      feat.get("reps_completed"), out_png)
         if r is None:
             print(f"  [SKIP] {key}: 波形を重ねられません")

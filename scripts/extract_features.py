@@ -838,9 +838,10 @@ def reps_from_video(v_hp, t, windows, fs):
 # ===========================================================================
 POSE_POINTS = ["left_shoulder", "right_shoulder", "left_hip", "right_hip",
                "left_knee", "right_knee", "left_ankle", "right_ankle"]
+POSE_FILL_MAX_GAP_S = 0.3   # これ以下の欠損は直線でつなぐ（_fill_smooth。コマを並べ直すときも、これより空いた所は埋めない）
 
 
-def _fill_smooth(sig, fs, max_gap_s=0.3):
+def _fill_smooth(sig, fs, max_gap_s=POSE_FILL_MAX_GAP_S):
     """
     max_gap_s 秒以下の欠損を直線でつなぎ、ローパスで平滑化する。それより長い欠損と、端の欠損は全部 NaN のまま残す。
     ローパスにかける前だけ、長い欠損も直線で仮につなぐ（平滑化の後で NaN に戻す）。直前の値のままで埋めると、
@@ -1025,13 +1026,25 @@ POSE_FRONTAL_KEYS = [
     "pose_max_shoulder_tilt_deg", "pose_shoulder_tilt_change_deg",
     "pose_max_hip_tilt_deg", "pose_max_trunk_side_lean_deg",
 ]
+# レップの中で肩（速度の元）が続けて取れなかった最長の時間 [s] と、そのレップ（1 始まり。欠けが無ければ None）。
+# 品質の確認用で、学習には使わない（2026-11-28 追加）
+POSE_GAP_KEYS = ["pose_max_gap_in_rep_s", "pose_max_gap_rep"]
 
 
 def _pose_empty(reason, n_frames=0):
     d = {"pose_available": False, "pose_n_frames": int(n_frames), "pose_error": reason}
-    for k in POSE_MOTION_KEYS + POSE_FRONTAL_KEYS:
+    for k in POSE_MOTION_KEYS + POSE_FRONTAL_KEYS + POSE_GAP_KEYS:
         d[k] = None
     return d
+
+
+def _longest_nan_run(a) -> int:
+    """配列の中で NaN が続く最長のコマ数（NaN が無ければ 0）"""
+    nan = np.isnan(np.asarray(a, dtype=float))
+    if not nan.any():
+        return 0
+    edges = np.diff(np.r_[0, nan.astype(int), 0])
+    return int((np.where(edges == -1)[0] - np.where(edges == 1)[0]).max())
 
 
 def _pose_fs(kp_df, fps) -> float:
@@ -1194,6 +1207,9 @@ def _pose_core(kp_df: pd.DataFrame, width, height, fs, view="front", expected_re
             "depth_bl": float(depth[b]),
             "hip_knee_dy_bl": float((hip_y[b] - kn_y[b]) / body_len),   # 正: 腰が膝より下
             "sticking_ratio": sticking,
+            # 肩が続けて取れなかった最長の時間 [s]（0.3 秒以下の欠けは _fill_smooth でつないであるので、
+            # 残っているのはそれより長い欠け）。その間のコマは速度・深さの計算に入っていない
+            "gap_s": _longest_nan_run(depth[s:e + 1]) / fs,
         }
         if frontal:
             rep.update({
@@ -1260,6 +1276,11 @@ def _pose_core(kp_df: pd.DataFrame, width, height, fs, view="front", expected_re
     else:
         feat.update({k: None for k in POSE_FRONTAL_KEYS})
 
+    # レップの中の長い欠け（品質の確認用。2026-11-28）
+    gaps = col("gap_s")
+    feat["pose_max_gap_in_rep_s"] = _r(float(np.max(gaps)) if nr else np.nan, 3)
+    feat["pose_max_gap_rep"] = int(np.argmax(gaps)) + 1 if nr and np.max(gaps) > 0 else None
+
     feat["_pose_reps"] = [{k: _r(val, 4) for k, val in r.items()} for r in reps]
     return {**quality, **feat}
 
@@ -1303,6 +1324,104 @@ def load_video_info(kp_csv: Optional[Path], video: Optional[Path]):
 
 
 # ===========================================================================
+# コマの間隔が一定でない動画（Android に多い。CLAUDE.md §7 の 15）。2026-11-28 追加
+#   骨格の計算は「コマ番号 ÷ フレームレート」を時刻にしている（コマの間隔が一定の前提）。間隔が一定でない動画では
+#   OpenCV のフレームレートは平均になり、その前提だと速く撮れた所の速度は遅く、遅く撮れた所は速く出る。
+#   pose_extract_yolo.py は各コマの再生時刻（pts_s）も CSV に書く（古い CSV には --add-frame-times で足せる）。
+# ===========================================================================
+FRAME_DT_TOL = 0.1               # コマの間隔が中央値から 1 割以上ずれたら「ずれた間隔」
+FRAME_IRREGULAR_MAX_PCT = 1.0    # ずれた間隔が 2 か所以上あり、全体のこの割合 [%] を超えたら並べ直す
+FRAME_JUMP_MAX = 2.5             # 中央値のこの倍より長い間隔（2 コマ以上続けて抜けた）が 1 か所でもあれば並べ直す
+# 今の iPhone → LINE の動画 36 本（2026-11-28 に確認）は、ずれた間隔が 1 本に 0〜1 か所（31 本は最初の間隔）、
+# 長さは中央値の最大 2.0 倍、ずれた間隔の割合は最大 0.69 % で、どれも並べ直さない（特徴量は前と同じ）
+
+
+def read_frame_times(video) -> np.ndarray:
+    """動画の各コマの再生時刻 [s]。OpenCV の CAP_PROP_POS_MSEC（grab / read した直後は、今のコマの時刻。
+    OpenCV 4.13 で、ffprobe の時刻と 0.01 ms 以内で一致することを確かめた。2026-11-28）"""
+    import cv2
+    cap = cv2.VideoCapture(str(video))
+    ts = []
+    while cap.grab():
+        ts.append(cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0)
+    cap.release()
+    return np.array(ts, dtype=float)
+
+
+def regularize_frame_times(kp_df, fps):
+    """
+    骨格の CSV にコマの再生時刻（pts_s）があれば、コマの間隔を調べ、一定でなければ等間隔のコマに並べ直す。
+      並べ直すのは: 中央値から 1 割以上ずれた間隔が 2 か所以上あり全体の 1 % を超える、
+                    または中央値の 2.5 倍より長い間隔がある（2 コマ以上続けて抜けた。抜けた分の時間が縮むのを防ぐ）とき。
+      並べ直し方: 中央値の間隔で等間隔に時刻を取り、前後のコマから直線で座標・信頼度を出す。
+                  元のコマの間が 0.3 秒（_fill_smooth でつなぐ長さ）より空いている所は欠損のまま残す（欠けとして知らせる）。
+    それ以外（間隔がほぼ一定・pts_s の無い古い CSV）は何も変えない（kp_df と fps をそのまま返す）。
+    戻り値: (kp_df, fps, info)。info は特徴量に残す 3 つ:
+      pose_frame_irregular_pct  ずれた間隔の割合 [%]（時刻が戻った・同じ時刻のコマも数える）
+      pose_frame_max_interval_s いちばん長い間隔 [s]
+      pose_frame_resampled      並べ直したか（pts_s が無ければ 3 つとも None）
+    """
+    info = {"pose_frame_irregular_pct": None, "pose_frame_max_interval_s": None, "pose_frame_resampled": None}
+    if kp_df is None or "pts_s" not in kp_df.columns:
+        return kp_df, fps, info
+    pts_all = pd.to_numeric(kp_df["pts_s"], errors="coerce").to_numpy(dtype=float)
+    # 時刻が読めないコマと、それまでのコマより進んでいないコマ（時刻が戻った・重複）は使わない
+    filled = np.where(np.isnan(pts_all), -np.inf, pts_all)
+    use = ~np.isnan(pts_all) & (pts_all > np.maximum.accumulate(np.r_[-np.inf, filled[:-1]]))
+    if use.sum() < 3:
+        return kp_df, fps, info
+    pts = pts_all[use]
+    dt = np.diff(pts)
+    med = float(np.median(dt))
+    n_bad = int(np.sum(np.abs(dt - med) > FRAME_DT_TOL * med)) + int((~use).sum())
+    pct = 100.0 * n_bad / max(len(kp_df) - 1, 1)
+    info["pose_frame_irregular_pct"] = _r(pct, 3)
+    info["pose_frame_max_interval_s"] = _r(float(dt.max()), 4)
+    if not (dt.max() > FRAME_JUMP_MAX * med or (n_bad >= 2 and pct > FRAME_IRREGULAR_MAX_PCT)):
+        info["pose_frame_resampled"] = False
+        return kp_df, fps, info
+
+    d = kp_df[use].reset_index(drop=True)
+    fs = 1.0 / med
+    rel = pts - pts[0]
+    tg = np.arange(int(np.floor(rel[-1] * fs + 1e-6)) + 1) / fs        # 等間隔の時刻（最初のコマが 0）
+    i = np.clip(np.searchsorted(rel, tg, side="right") - 1, 0, len(rel) - 2)
+    span = rel[i + 1] - rel[i]
+    w = np.clip((tg - rel[i]) / span, 0.0, 1.0)
+    at_a, at_b = w <= 1e-6, w >= 1 - 1e-6                               # 元のコマとちょうど同じ時刻
+    hole = (span > POSE_FILL_MAX_GAP_S) & ~at_a & ~at_b
+    out = {"frame": np.arange(len(tg)), "time_s": np.round(tg, 4), "pts_s": np.round(pts[0] + tg, 5)}
+    for c in d.columns:
+        if c in out:
+            continue
+        v = pd.to_numeric(d[c], errors="coerce").to_numpy(dtype=float)
+        a, b = v[i], v[i + 1]
+        val = np.where(at_a, a, np.where(at_b, b, a + (b - a) * w))
+        val[hole] = np.nan
+        out[c] = val
+    info["pose_frame_resampled"] = True
+    return pd.DataFrame(out), fs, info
+
+
+def read_pose(kp_csv, video=None):
+    """
+    骨格の CSV（pose_extract_yolo.py の出力）と動画の大きさ・フレームレートを読む: (kp_df, width, height, fps, frames)。
+    コマの間隔が一定でない動画は、並べ直した kp_df とそのフレームレートを返す（regularize_frame_times。frames はその info）。
+    特徴量（extract_one_trial）・正面の比較（compare_video_imu.py）・時刻合わせの確認図（plot_sync.py）で同じ読み方にする。
+    """
+    kp_csv = Path(kp_csv) if kp_csv is not None else None
+    kp_df = None
+    if kp_csv is not None and kp_csv.exists():
+        try:
+            kp_df = pd.read_csv(kp_csv)
+        except Exception:
+            kp_df = None
+    w, h, fps = load_video_info(kp_csv, video)
+    kp_df, fps, frames = regularize_frame_times(kp_df, fps)
+    return kp_df, w, h, fps, frames
+
+
+# ===========================================================================
 # 1試技ぶんの特徴量を計算
 # ===========================================================================
 def extract_one_trial(imu_csv: Optional[Path], kp_csv: Optional[Path],
@@ -1320,16 +1439,12 @@ def extract_one_trial(imu_csv: Optional[Path], kp_csv: Optional[Path],
 
     # 骨格（あれば）を先に計算する（IMU のレップを動画のレップ区間で取るため）
     view = set_meta.get("camera_view") or meta.get("camera_view") or "front"
-    kp_df = None
-    if kp_csv is not None and kp_csv.exists():
-        try:
-            kp_df = pd.read_csv(kp_csv)
-        except Exception:
-            kp_df = None
-    w, h, fps = load_video_info(kp_csv, video)
+    # コマの間隔が一定でない動画は、ここで並べ直す（時刻合わせ・IMU のレップ区間もこの時刻で）
+    kp_df, w, h, fps, frames = read_pose(kp_csv, video)
     pose_feat = compute_pose_features(kp_df, w, h, fps, view=view,
                                       expected_reps=expected_reps,
                                       height_cm=profile.get("height_cm"))
+    pose_feat.update(frames)
 
     # IMU（あれば）: 動画の回数が申告どおりで、時刻が合えば、動画のレップ区間で IMU のレップを取る
     imu_feat = {}

@@ -267,13 +267,13 @@ def fig_bland_altman(reps, summ, out, title=None, note=FIG_NOTE, vid_name="動�
         for sid, g in reps.groupby("subject_id"):
             ax.scatter((g[f"imu_{k}"] + g[f"vid_{k}"]) / 2, g[f"diff_{k}"], s=16, alpha=0.75,
                        color=col[sid], label=sid)
-        title = f"{name} [{unit}]: {METRIC_DESC[k]}"
+        ax_title = f"{name} [{unit}]: {METRIC_DESC[k]}"      # 引数の title（図全体の題）とは別の名前にする
         if s.get("n", 0) >= 2:
             for y, ls in ((s["bias"], "-"), (s["loa_low"], "--"), (s["loa_high"], "--")):
                 ax.axhline(y, color="k", lw=0.9, ls=ls)
-            title += (f"\nずれの平均 {s['bias']:+.3f} {unit}、95 % のレップは {s['loa_low']:+.3f}〜{s['loa_high']:+.3f}"
-                      f"（n={int(s['n'])}）")
-        ax.set_title(title, fontsize=9)
+            ax_title += (f"\nずれの平均 {s['bias']:+.3f} {unit}、95 % のレップは {s['loa_low']:+.3f}〜{s['loa_high']:+.3f}"
+                         f"（n={int(s['n'])}）")
+        ax.set_title(ax_title, fontsize=9)
         ax.axhline(0, color="gray", lw=0.6)
         ax.set_xlabel(f"その値の大きさ（IMU と{vid_name}の平均）[{unit}]")
         ax.set_ylabel(f"{vid_name} − IMU [{unit}]")
@@ -350,13 +350,14 @@ def main():
         if not prof.get("height_cm"):
             print(f"  [SKIP] {key}: subjects.json に身長がありません")
             continue
-        w, h, fps = ef.load_video_info(kp_csv, video)
+        # 骨格も特徴量と同じ読み方（コマの間隔が一定でない動画は並べ直す）
+        kp_df, w, h, fps, _ = ef.read_pose(kp_csv, video)
         # IMU は特徴量と同じ読み方（解析に使う校正があれば当てはめる）
         imu_df, calib = ef.read_imu(imu_csv, ef.data_root_of(meta_json))
         n_calib += calib is not None
         if bool(feat.get("imu_calibrated")) != (calib is not None):
             stale.append(key)
-        rows = compare_set(feat, pd.read_csv(kp_csv), w, h, fps, imu_df,
+        rows = compare_set(feat, kp_df, w, h, fps, imu_df,
                            prof["height_cm"], expected_reps=row.get("reps_completed"))
         for r in rows:
             r.update({"subject_id": key[0], "session_id": key[1], "set_no": key[2], "date": row.get("date"),

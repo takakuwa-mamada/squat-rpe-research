@@ -1084,6 +1084,285 @@ def test_pose_left_right_swap_is_not_another_person():
     assert not ef._other_person_frames(sw, 720, 1280, 30.0).any()
 
 
+# ---------------------------------------------------------------------------
+# レップの中で骨格が 0.3 秒より長く続けて取れなかったことを知らせる（2026-11-28）
+# ---------------------------------------------------------------------------
+def with_lost_frames(kp, t0, dur):
+    """t0 秒から dur 秒だけ、全部の点の信頼度を下げる（人を検出できないコマ）。戻り値: 下げたコマ数"""
+    out = kp.copy()
+    idx = (out["time_s"] >= t0) & (out["time_s"] < t0 + dur)
+    out.loc[idx, [c for c in out.columns if c.endswith("_conf")]] = 0.05
+    return out, int(idx.sum())
+
+
+def test_pose_reports_long_gap_inside_a_rep():
+    """2 回目の底から上がり始め（6.0〜6.6 秒）に骨格が取れない → 2 回目に 0.6 秒の欠け。要確認として出すが、学習には使う"""
+    from quality_checks import check_set, exclusion_reasons
+    kp, _ = make_keypoints(n_reps=3)
+    bad, n = with_lost_frames(kp, 6.0, 0.6)
+    f = ef.compute_pose_features(bad, 720, 1280, 30.0, view="front", expected_reps=3)
+    assert f["pose_n_reps_detected"] == 3
+    assert abs(f["pose_max_gap_in_rep_s"] - n / 30.0) < 1.5 / 30.0
+    assert f["pose_max_gap_rep"] == 2
+    assert f["_pose_reps"][1]["gap_s"] == pytest.approx(f["pose_max_gap_in_rep_s"], abs=1e-3)
+    assert f["_pose_reps"][0]["gap_s"] == 0.0 and f["_pose_reps"][2]["gap_s"] == 0.0
+    row = {"rpe": 8, "weight_kg": 90, "reps_completed": 3, "modality": "video", **f}
+    gap_issues = [i for i in check_set(row) if "取れなかった" in i.text]
+    assert len(gap_issues) == 1 and not gap_issues[0].exclude and "2 回目" in gap_issues[0].text
+    assert exclusion_reasons(row) == {"imu": [], "video": []}
+
+
+@pytest.mark.parametrize("t0, dur", [(6.2, 0.2),     # 0.3 秒以下: 直線でつなぐ
+                                     (0.5, 1.0)])    # レップの外（1 回目の前に立っている間）
+def test_pose_no_gap_report_for_short_or_outside_gaps(t0, dur):
+    """0.3 秒以下の欠けと、レップの外の長い欠けは知らせない"""
+    from quality_checks import check_set
+    kp, _ = make_keypoints(n_reps=3)
+    bad, _ = with_lost_frames(kp, t0, dur)
+    f = ef.compute_pose_features(bad, 720, 1280, 30.0, view="front", expected_reps=3)
+    assert f["pose_n_reps_detected"] == 3
+    assert f["pose_max_gap_in_rep_s"] == 0.0
+    assert f["pose_max_gap_rep"] is None
+    row = {"rpe": 8, "weight_kg": 90, "reps_completed": 3, "modality": "video", **f}
+    assert not any("取れなかった" in i.text for i in check_set(row))
+
+
+def test_pose_gap_keys_exist_when_pose_is_missing():
+    """骨格が無いセットでも列はそろえる（集計の列がセットによって変わらないように）"""
+    f = ef.compute_pose_features(None)
+    assert "pose_max_gap_in_rep_s" in f and f["pose_max_gap_in_rep_s"] is None
+    assert "pose_max_gap_rep" in f and f["pose_max_gap_rep"] is None
+
+
+# ---------------------------------------------------------------------------
+# コマの間隔が一定でない動画（Android に多い。CLAUDE.md §7 の 15）: コマの再生時刻で並べ直す（2026-11-28）
+# ---------------------------------------------------------------------------
+def with_frame_times(kp, pts):
+    """pose_extract_yolo.py（2026-11-28 から）と同じく、各コマの再生時刻 pts_s を time_s の後ろに足す"""
+    out = kp.copy()
+    out.insert(2, "pts_s", np.round(pts, 5))
+    return out
+
+
+def as_uneven_video(kp, keep):
+    """30 fps で撮った kp のうち keep のコマだけが残った動画。OpenCV のフレームレートは平均（コマ数 ÷ 長さ）になり、
+    古い計算は「コマ番号 ÷ その値」を時刻にしていた。戻り値: (keypoints, OpenCV が返すフレームレート)"""
+    pts = kp["time_s"].to_numpy()[keep]
+    sub = kp[keep].reset_index(drop=True)
+    fps_avg = len(sub) / (pts[-1] - pts[0] + 1 / 30.0)
+    sub["frame"] = np.arange(len(sub))
+    sub["time_s"] = np.round(sub["frame"] / fps_avg, 4)
+    return with_frame_times(sub, pts), fps_avg
+
+
+def half_rate_after_middle(n):
+    """前半は 30 fps、後半は 1 コマおき（15 fps）に残す（暗い所で Android がコマを落とすなど）"""
+    keep = np.ones(n, dtype=bool)
+    keep[n // 2:][1::2] = False
+    return keep
+
+
+def test_even_frame_times_with_one_odd_interval_are_left_as_they_are():
+    """今の iPhone → LINE の動画（30.000 fps で、1 本に 1 か所だけ間隔がずれる）は何も変えない"""
+    kp, _ = make_keypoints(n_reps=3)
+    pts = kp["time_s"].to_numpy().copy()
+    pts[150:] += 0.5 / 30.0                                  # 150 コマ目の前だけ間隔が 1.5 倍
+    kpt = with_frame_times(kp, pts)
+    out, fps, info = ef.regularize_frame_times(kpt, 29.95)
+    assert out is kpt and fps == 29.95
+    assert info["pose_frame_resampled"] is False
+    assert 0 < info["pose_frame_irregular_pct"] < 1.0
+    a = ef.compute_pose_features(kp, 720, 1280, 29.95, view="front", expected_reps=3)
+    b = ef.compute_pose_features(out, 720, 1280, fps, view="front", expected_reps=3)
+    assert a == b
+
+
+UNKNOWN_FRAMES = {"pose_frame_irregular_pct": None, "pose_frame_max_interval_s": None, "pose_frame_resampled": None}
+
+
+def test_frame_times_unknown_for_old_csv():
+    """コマの時刻（pts_s）の無い古い CSV は何も変えず、分からないとだけ残す"""
+    kp, _ = make_keypoints(n_reps=2)
+    out, fps, info = ef.regularize_frame_times(kp, 30.0)
+    assert out is kp and fps == 30.0
+    assert info == UNKNOWN_FRAMES
+
+
+def test_uneven_frame_times_are_resampled_and_velocity_stays_right():
+    """前半 30 fps・後半 15 fps の動画。コマの時刻で並べ直すと、速度・速度低下・レップの時刻が 30 fps の動画と同じになる。
+    並べ直さない（コマ番号 ÷ 平均のフレームレート）と、前半の速度は遅く・後半は速く出て、速度低下が大きくずれる。
+    底で止まらない動き（pause=0）にする: 底で 0.2 秒止まると、その中のどこを「いちばん低い所」と取るかで上昇時間が
+    0.13 秒変わり（コマの間隔が一定の 15 fps の動画でも同じ）、並べ直しの良し悪しと区別できないため"""
+    kp, _ = make_keypoints(n_reps=5, pause=0.0)
+    vfr, fps_avg = as_uneven_video(kp, half_rate_after_middle(len(kp)))
+    true = ef.compute_pose_features(kp, 720, 1280, 30.0, view="front", expected_reps=5)
+    naive = ef.compute_pose_features(vfr, 720, 1280, fps_avg, view="front", expected_reps=5)
+    out, fps, info = ef.regularize_frame_times(vfr, fps_avg)
+    assert info["pose_frame_resampled"] is True and info["pose_frame_irregular_pct"] > 1.0
+    assert fps == pytest.approx(30.0, rel=1e-3)
+    fixed = ef.compute_pose_features(out, 720, 1280, fps, view="front", expected_reps=5)
+    assert fixed["pose_n_reps_detected"] == 5
+    assert abs(fixed["pose_first_rep_mcv_bl"] / true["pose_first_rep_mcv_bl"] - 1) < 0.03
+    assert abs(fixed["pose_last_rep_mcv_bl"] / true["pose_last_rep_mcv_bl"] - 1) < 0.05
+    assert abs(fixed["pose_velocity_loss_pct"] - true["pose_velocity_loss_pct"]) < 3.0
+    for a, b in zip(fixed["_pose_reps"], true["_pose_reps"]):
+        assert abs(a["bottom_t_s"] - b["bottom_t_s"]) < 1.5 / 30.0
+    assert naive["pose_velocity_loss_pct"] is None or \
+        abs(naive["pose_velocity_loss_pct"] - true["pose_velocity_loss_pct"]) > 15.0
+
+
+def test_frozen_stretch_is_resampled_and_left_empty():
+    """30 fps の動画で、2 回目の底の 0.6 秒のコマが抜けた（動画が止まった）。古い計算では抜けた 0.6 秒が 1 コマ分に縮む。
+    並べ直すと後のレップの時刻は合い、抜けた所は埋めずに欠けとして知らせる"""
+    kp, _ = make_keypoints(n_reps=3)
+    t = kp["time_s"].to_numpy()
+    vfr, fps_avg = as_uneven_video(kp, ~((t > 6.0) & (t < 6.6)))
+    out, fps, info = ef.regularize_frame_times(vfr, fps_avg)
+    assert info["pose_frame_resampled"] is True
+    assert fps == pytest.approx(30.0, rel=1e-3)
+    tg = out["time_s"].to_numpy()
+    assert out.loc[(tg > 6.03) & (tg < 6.57), "left_shoulder_y"].isna().all()
+    assert out.loc[tg < 5.95, "left_shoulder_y"].notna().all()
+    f = ef.compute_pose_features(out, 720, 1280, fps, view="front", expected_reps=3)
+    true = ef.compute_pose_features(kp, 720, 1280, 30.0, view="front", expected_reps=3)
+    assert f["pose_max_gap_rep"] == 2 and f["pose_max_gap_in_rep_s"] > 0.4
+    assert abs(f["_pose_reps"][2]["bottom_t_s"] - true["_pose_reps"][2]["bottom_t_s"]) < 1.5 / 30.0
+
+
+def test_read_frame_times_follows_dropped_frames(tmp_path):
+    """コマの時刻は OpenCV の CAP_PROP_POS_MSEC（grab した直後は今のコマの時刻）。ffmpeg で 10 コマに 3 コマ抜いた動画で確かめる"""
+    import shutil
+    ff = shutil.which("ffmpeg")
+    if ff is None:
+        pytest.skip("ffmpeg が無い")
+    src, out = tmp_path / "cfr.mp4", tmp_path / "vfr.mp4"
+    subprocess.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=30",
+                    "-pix_fmt", "yuv420p", str(src)], check=True)
+    subprocess.run([ff, "-y", "-v", "error", "-i", str(src), "-vf", r"select='not(between(mod(n\,10)\,3\,5))'",
+                    "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", str(out)], check=True)
+    t = ef.read_frame_times(out)
+    kept = [i for i in range(60) if not 3 <= i % 10 <= 5]
+    assert len(t) == len(kept)
+    assert np.allclose(t - t[0], np.array(kept) / 30.0, atol=1e-3)
+
+
+def test_read_pose_applies_frame_times(tmp_path):
+    """特徴量・正面の比較・時刻合わせの確認図は同じ読み方（read_pose）。pts_s の無い古い CSV はそのまま"""
+    kp, _ = make_keypoints(n_reps=3)
+    vfr, fps_avg = as_uneven_video(kp, half_rate_after_middle(len(kp)))
+    pose = tmp_path / "pose"
+    pose.mkdir()
+    for name, df, fps in (("set01", kp, 30.0), ("set02", vfr, fps_avg)):
+        df.to_csv(pose / f"{name}_yolo_keypoints.csv", index=False)
+        (pose / f"{name}_yolo_info.json").write_text(
+            json.dumps({"width": 720, "height": 1280, "fps": fps}), encoding="utf-8")
+    d1, w, h, f1, i1 = ef.read_pose(pose / "set01_yolo_keypoints.csv")
+    assert (w, h, f1) == (720, 1280, 30.0) and len(d1) == len(kp)
+    assert i1 == UNKNOWN_FRAMES
+    d2, w, h, f2, i2 = ef.read_pose(pose / "set02_yolo_keypoints.csv")
+    assert i2["pose_frame_resampled"] is True and f2 == pytest.approx(30.0, rel=1e-3)
+    assert i2["pose_frame_max_interval_s"] == pytest.approx(2 / 30.0, abs=1e-3)
+    assert abs(len(d2) - len(kp)) <= 1
+    d0, w0, h0, f0, i0 = ef.read_pose(None)
+    assert d0 is None and i0 == UNKNOWN_FRAMES
+
+
+def test_add_frame_times_to_existing_pose_csv(tmp_path):
+    """骨格推定をやり直さずに、古い骨格の CSV にコマの時刻（pts_s）を足す。座標・信頼度は変えない。
+    2 回目は何もしない。コマ数が CSV の行数と違えば足さない"""
+    import shutil
+    ff = shutil.which("ffmpeg")
+    if ff is None:
+        pytest.skip("ffmpeg が無い")
+    pytest.importorskip("ultralytics")
+    import pose_extract_yolo as px
+    vdir, pose = tmp_path / "videos", tmp_path / "pose"
+    vdir.mkdir()
+    pose.mkdir()
+    subprocess.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=30",
+                    "-vf", r"select='not(between(mod(n\,10)\,3\,5))'", "-fps_mode", "passthrough",
+                    "-pix_fmt", "yuv420p", str(vdir / "set01.mp4")], check=True)
+    kept = [i for i in range(60) if not 3 <= i % 10 <= 5]          # 60 コマのうち 42 コマが残る
+    kp, _ = make_keypoints(n_reps=1)
+    kp.iloc[:len(kept)].to_csv(pose / "set01_yolo_keypoints.csv", index=False)
+    before = pd.read_csv(pose / "set01_yolo_keypoints.csv")
+    msg = px.add_frame_times(vdir / "set01.mp4", pose)
+    after = pd.read_csv(pose / "set01_yolo_keypoints.csv")
+    cols = list(after.columns)
+    assert cols.index("pts_s") == cols.index("time_s") + 1
+    pd.testing.assert_frame_equal(after.drop(columns="pts_s"), before)
+    assert np.allclose(after["pts_s"] - after["pts_s"][0], np.array(kept) / 30.0, atol=1e-3)
+    assert "並べ直す" in msg
+    assert px.add_frame_times(vdir / "set01.mp4", pose) == "済み"
+    shutil.copy(vdir / "set01.mp4", vdir / "set02.mp4")
+    kp.iloc[:30].to_csv(pose / "set02_yolo_keypoints.csv", index=False)
+    msg2 = px.add_frame_times(vdir / "set02.mp4", pose)
+    assert "足さない" in msg2 and "pts_s" not in pd.read_csv(pose / "set02_yolo_keypoints.csv").columns
+
+
+def test_add_frame_times_keeps_the_text_of_other_columns(tmp_path):
+    """コマの時刻を足しても、ほかの列は文字のまま残る（行末の CRLF も）。pandas の既定の読み込みは値によって最後の桁を違えるので、
+    読んでから書き直すとその値の文字が変わる（実データの S001 SES003 set04 の右目の信頼度 2.0816274627577513e-05 で起きた。2026-11-28）"""
+    import shutil
+    ff = shutil.which("ffmpeg")
+    if ff is None:
+        pytest.skip("ffmpeg が無い")
+    pytest.importorskip("ultralytics")
+    import pose_extract_yolo as px
+    vdir, pose = tmp_path / "videos", tmp_path / "pose"
+    vdir.mkdir()
+    pose.mkdir()
+    subprocess.run([ff, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=30",
+                    "-pix_fmt", "yuv420p", str(vdir / "set01.mp4")], check=True)
+    kp, _ = make_keypoints(n_reps=1)
+    lines = kp.iloc[:30].to_csv(index=False, lineterminator="\r\n").splitlines(keepends=True)
+    hdr = lines[0].rstrip("\r\n").split(",")
+    j = max(i for i, c in enumerate(hdr) if c.endswith("_conf"))
+    fields = lines[5].rstrip("\r\n").split(",")
+    fields[j] = "2.0816274627577513e-05"
+    lines[5] = ",".join(fields) + "\r\n"
+    original = "".join(lines)
+    csv = pose / "set01_yolo_keypoints.csv"
+    csv.write_bytes(original.encode("utf-8"))
+    msg = px.add_frame_times(vdir / "set01.mp4", pose)
+    assert msg.startswith("足した"), msg
+    new = csv.read_bytes().decode("utf-8").splitlines(keepends=True)
+    at = new[0].rstrip("\r\n").split(",").index("pts_s")
+
+    def without_pts(line):
+        body = line.rstrip("\r\n")
+        f = body.split(",")
+        del f[at]
+        return ",".join(f) + line[len(body):]
+    assert "".join(without_pts(ln) for ln in new) == original
+
+
+def test_trial_with_uneven_frame_times_syncs_and_reports(tmp_path):
+    """コマの間隔が一定でない動画（前半 30 fps・後半 15 fps）でも、1 試技の通しで時刻合わせが合い、
+    IMU のレップを動画のレップ区間で取れる。並べ直したことは特徴量に残り、品質レポートで知らせる（学習には使う）"""
+    from quality_checks import check_set, exclusion_reasons
+    kp, _ = make_keypoints(n_reps=5, lead=1.0, tail=1.0)
+    vfr, fps_avg = as_uneven_video(kp, half_rate_after_middle(len(kp)))
+    imu, _ = imu_with_walkout_and_rack()
+    (tmp_path / "pose").mkdir()
+    (tmp_path / "imu").mkdir()
+    vfr.to_csv(tmp_path / "pose" / "set01_yolo_keypoints.csv", index=False)
+    (tmp_path / "pose" / "set01_yolo_info.json").write_text(
+        json.dumps({"width": 720, "height": 1280, "fps": fps_avg}), encoding="utf-8")
+    imu.to_csv(tmp_path / "imu" / "set01_BAR.csv", index=False)
+    meta = {"session_id": "SES001", "subject_id": "S999", "date": "2026-11-01",
+            "sets": [{"set_no": 1, "reps_completed": 5, "rpe": 8, "weight_kg": 100}]}
+    (tmp_path / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    f = ef.extract_one_trial(tmp_path / "imu" / "set01_BAR.csv", tmp_path / "pose" / "set01_yolo_keypoints.csv",
+                             tmp_path / "meta.json", 1)
+    assert f["pose_frame_resampled"] is True and f["pose_frame_irregular_pct"] > 1.0
+    assert f["imu_rep_source"] == "video" and f["imu_n_reps_detected"] == 5
+    assert abs(f["sync_offset_s"] - 5.0) < 0.05
+    assert any("コマの間隔" in i.text and not i.exclude for i in check_set(f))
+    assert exclusion_reasons(f) == {"imu": [], "video": []}
+    assert not any("コマの間隔" in i.text for i in check_set({**f, "pose_frame_resampled": False}))
+
+
 def test_quality_notes_imu_without_still_period():
     """IMU に静止区間がないセットは要確認として出すが、学習からは外さない（2026-10-31 ユーザー判断）"""
     from quality_checks import check_set, exclusion_reasons
@@ -1143,6 +1422,31 @@ def test_compare_video_imu_agrees_on_true_scale():
     assert rows["bottom_gap_s"].abs().median() < 0.07 and rows["bottom_gap_s"].abs().max() < 0.25
     big = pd.DataFrame(cv.compare_set(feat, kp, 720, 1280, 30.0, imu, height_cm * 1.1, expected_reps=5))
     assert abs(big["vid_mcv"].mean() / rows["vid_mcv"].mean() - 1.1) < 0.01
+
+
+def test_bland_altman_figure_keeps_its_title(tmp_path, monkeypatch):
+    """Bland–Altman 図の上の大きな題は、渡した題（横の比較）か、無ければ既定の題。パネルの題で上書きしない
+    （2026-11-28 に直した。それまでは正面・横とも、最後のパネル（深さ）の題が大きな題になっていた）"""
+    import matplotlib.figure
+    import compare_video_imu as cv
+    kp, _ = make_keypoints(n_reps=5, lead=1.0, tail=1.0)
+    imu, _ = imu_with_walkout_and_rack()
+    imu = m5_like_receive(imu)
+    feat = {**ef.compute_pose_features(kp, 720, 1280, 30.0, view="front", expected_reps=5),
+            **ef.sync_video_imu(kp, 720, 1280, 30.0, imu)}
+    rows = pd.DataFrame(cv.compare_set(feat, kp, 720, 1280, 30.0, imu, 160.0, expected_reps=5))
+    rows["subject_id"] = "S001"
+    summ = cv.summarize(rows)
+    seen = []
+    save = matplotlib.figure.Figure.savefig
+
+    def spy(fig, *a, **k):
+        seen.append(fig._suptitle.get_text() if fig._suptitle is not None else None)
+        return save(fig, *a, **k)
+    monkeypatch.setattr(matplotlib.figure.Figure, "savefig", spy)
+    cv.fig_bland_altman(rows, summ, tmp_path / "front.png")
+    cv.fig_bland_altman(rows, summ, tmp_path / "side.png", title="横の題")
+    assert seen == ["動画（肩）と IMU（バー）のレップごとの一致（Bland–Altman 図、参考値）", "横の題"]
 
 
 # ---------------------------------------------------------------------------

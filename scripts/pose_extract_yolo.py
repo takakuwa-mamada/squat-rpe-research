@@ -16,6 +16,11 @@
    python pose_extract_yolo.py --force --model yolo26m-pose.pt
    python pose_extract_yolo.py --device cuda                # GPU使用 (デフォルト自動)
    python pose_extract_yolo.py --device cpu                 # CPU強制
+   python pose_extract_yolo.py --add-frame-times            # 古い骨格の CSV に各コマの再生時刻（pts_s）を足すだけ
+                                                            # （骨格推定はやり直さない。2026-11-28 追加）
+
+ 出力の keypoints CSV: frame, time_s（コマ番号 ÷ フレームレート）, pts_s（そのコマの再生時刻。2026-11-28 から）, 17 点の x/y/conf。
+   コマの間隔が一定でない動画は、extract_features.py が pts_s を使って等間隔に並べ直す（CLAUDE.md §7 の 15）
 
  依存ライブラリ:
    pip install ultralytics opencv-python numpy pandas matplotlib tqdm
@@ -253,6 +258,8 @@ def process_one_video(model, video_path: Path, out_dir: Path,
         if not ok:
             break
         time_s = frame_idx / fps
+        # このコマの再生時刻（read した直後は今のコマの時刻。コマの間隔が一定でない動画に使う。2026-11-28）
+        pts_s = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
 
         # YOLO推論
         results = model.predict(
@@ -276,7 +283,7 @@ def process_one_video(model, video_path: Path, out_dir: Path,
                 kp_conf = r.keypoints.conf[best].cpu().numpy()  # (17,)
 
         # 行の作成
-        row = {"frame": frame_idx, "time_s": round(time_s, 4)}
+        row = {"frame": frame_idx, "time_s": round(time_s, 4), "pts_s": round(pts_s, 5)}
         if kp_xy is not None:
             kp_full = np.concatenate([kp_xy, kp_conf[:, None]], axis=1)
             for i, name in enumerate(COCO_KEYPOINTS):
@@ -433,6 +440,53 @@ def find_videos(filter_subject: Optional[str] = None):
     return uniq
 
 
+def add_frame_times(video: Path, out_dir: Path) -> str:
+    """
+    古い骨格の CSV（コマの再生時刻 pts_s が無いもの）に、動画から読んだ各コマの再生時刻を time_s の後ろに足す（2026-11-28）。
+    骨格推定はやり直さず、ほかの列は文字のまま残す（各行の time_s の後ろに 1 つ差し込むだけ。行末も元のまま）。
+    pandas で読んでから書き直すと、既定の読み込みが最後の桁を違えた値の文字が変わる（S001 SES003 set04 の右目の信頼度 1 つで起きた）。
+    書いた後に読み直して、ほかの列が同じことも確かめてから置き換える。
+    動画のコマ数が CSV の行数と違うとき、CSV の形が想定と違うとき（引用符・空の行・列の数の違う行）は何もしない。戻り値: 結果の一言
+    """
+    import extract_features as ef
+    kp_csv = out_dir / f"{video.stem}_yolo_keypoints.csv"
+    if not kp_csv.exists():
+        return "骨格の CSV なし"
+    df = pd.read_csv(kp_csv)
+    if "pts_s" in df.columns:
+        return "済み"
+    with open(kp_csv, encoding="utf-8", newline="") as f:
+        lines = f.read().splitlines(keepends=True)
+    header = lines[0].rstrip("\r\n").split(",")
+    rows = lines[1:]
+    if ('"' in "".join(lines) or "time_s" not in header or len(rows) != len(df)
+            or any(len(ln.rstrip("\r\n").split(",")) != len(header) for ln in rows)):
+        return "CSV の形が想定と違う（足さない）"
+    pts = ef.read_frame_times(video)
+    if len(pts) != len(df):
+        return f"動画のコマ数 {len(pts)} ≠ CSV の行数 {len(df)}（足さない）"
+    at = header.index("time_s") + 1
+
+    def with_field(line, value):
+        body = line.rstrip("\r\n")
+        fields = body.split(",")
+        fields.insert(at, value)
+        return ",".join(fields) + line[len(body):]
+    pts_r = np.round(pts, 5)
+    out = [with_field(lines[0], "pts_s")] + [with_field(ln, repr(float(p))) for ln, p in zip(rows, pts_r)]
+    tmp = kp_csv.with_name(kp_csv.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write("".join(out))
+    back = pd.read_csv(tmp)
+    if not (back.drop(columns="pts_s").equals(df) and np.allclose(back["pts_s"].to_numpy(), pts_r, rtol=0, atol=1e-9)):
+        tmp.unlink()
+        return "書き直すとほかの列が変わる（足さない）"
+    os.replace(tmp, kp_csv)
+    _, _, info = ef.regularize_frame_times(back, None)
+    return (f"足した（間隔が 1 割以上ずれた所 {info['pose_frame_irregular_pct']} %、いちばん長い間隔 "
+            f"{info['pose_frame_max_interval_s']} 秒 → {'並べ直す' if info['pose_frame_resampled'] else 'そのまま'}）")
+
+
 def is_already_processed(video: Path, out_dir: Path) -> bool:
     stem = video.stem
     needed = [
@@ -457,7 +511,16 @@ def main():
                     help=f"YOLO model file (default: {DEFAULT_MODEL})")
     ap.add_argument("--device", type=str, default=None,
                     help="cuda, cpu, or auto (default: auto)")
+    ap.add_argument("--add-frame-times", action="store_true",
+                    help="古い骨格の CSV に各コマの再生時刻（pts_s）を足すだけ（骨格推定はやり直さない）")
     args = ap.parse_args()
+
+    if args.add_frame_times:
+        tasks = find_videos(filter_subject=args.subject)
+        print(f"[コマの時刻] {len(tasks)} 本の動画の、骨格の CSV にコマの再生時刻を足す")
+        for video, out_dir in tasks:
+            print(f"  {video.relative_to(DATA_ROOT)}: {add_frame_times(video, out_dir)}")
+        return
 
     save_annotated = not args.no_video
     save_plot      = not args.no_plot

@@ -21,7 +21,9 @@
    動画と IMU の時刻合わせが不確か（IMU だけでレップを数えた。回数・速度低下の確認は上のとおり）、
    IMU に静止区間がない（重力・ドリフトの補正の足場がなく、速度・変位がずれやすい。2026-09-18 S002 set02 で
    上昇の変位が同じ人のほかのセットより 11〜12 cm 小さく出た。外すかどうかはまだ決めない: 2026-10-31 ユーザー判断）、
-   骨格の追跡が別の人に移ったコマがあった（カメラの前を人が横切ったなど。そのコマは特徴量に使っていない）
+   骨格の追跡が別の人に移ったコマがあった（カメラの前を人が横切ったなど。そのコマは特徴量に使っていない）、
+   レップの中で肩が 0.3 秒より長く続けて取れなかった（その間のコマは速度の計算に入っていない。2026-11-28 追加）、
+   コマの間隔が一定でない動画だった（コマの時刻に合わせて並べ直して計算した。2026-11-28 追加）
  ラベル（RPE・重量・回数）の未入力は学習スクリプト側で扱う
    （RPE が無いセットは使わない。重量・回数が無いセットは context の条件から外れる）
 
@@ -44,6 +46,8 @@ SHOULDER_W_MIN = 0.12   # 肩幅 / 体の高さ がこれ未満なら、正面�
 IMU_AZ_MIN = 0.8        # 静止時の az の中央値 [g]。下回っても学習には使う
 IMU_FS_MIN = 80.0       # 受信レート [Hz]。下回ると受信が途切れている
 VL_MIN_PCT = -10.0      # 速度低下 [%] がこれ未満 = 最後のレップが 1 回目より 10 % 以上速い（レップの取り違え）
+POSE_REP_GAP_MAX_S = 0.3  # レップの中で肩が続けて取れなかった時間 [s] がこれを超えたら知らせる（学習には使う）。
+                          # 0.3 秒以下の欠けは extract_features._fill_smooth が直線でつないでいる
 
 
 class Issue(NamedTuple):
@@ -110,6 +114,18 @@ def check_set(row) -> list:
         if other:
             out.append(Issue("video", f"骨格の追跡が別の人に移ったコマ {int(other)} を使わなかった（カメラの前を人が横切ったなど）",
                              False))
+        if _flag(row.get("pose_frame_resampled")):
+            pct, mx = _num(row, "pose_frame_irregular_pct"), _num(row, "pose_frame_max_interval_s")
+            out.append(Issue("video", "コマの間隔が一定でない動画（間隔が 1 割以上ずれた所が全体の "
+                                      f"{pct if pct is not None else float('nan'):.1f} %、いちばん長い間隔 "
+                                      f"{mx if mx is not None else float('nan'):.2f} 秒）。コマの時刻に合わせて並べ直して計算した",
+                             False))
+        gap = _num(row, "pose_max_gap_in_rep_s")
+        if gap is not None and gap > POSE_REP_GAP_MAX_S:
+            k = _num(row, "pose_max_gap_rep")
+            where = f"{int(k)} 回目" if k is not None else "レップの中"
+            out.append(Issue("video", f"骨格（肩）が {gap:.1f} 秒続けて取れなかった（{where}。"
+                                      "その間のコマは速度の計算に入っていない）", False))
         if vis is not None and vis < POSE_VIS_MIN:
             out.append(Issue("video", f"キーポイントの信頼度が低い（{vis:.2f}）", False))
         if ankle is not None and ankle > ANKLE_Y_MAX:
