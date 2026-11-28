@@ -23,11 +23,14 @@
 
  出力（outputs/）:
    rep_compare_video_imu.csv          1 行 = 1 レップ（IMU と動画の値、差）
-   rep_compare_video_imu_summary.csv  指標ごとの n・平均・差（バイアス）・SD・95 % 一致限界・r・倍率
+   rep_compare_video_imu_summary.csv  指標ごとの n・平均・差（バイアス）・SD・95 % 一致限界・r・倍率、
+                                      繰り返し測定の一致限界（n_sets・sd_within・sd_between・sd_rm・loa_low_rm・loa_high_rm）
    rep_compare_video_imu_sets.csv     1 行 = 1 セット（MCV の倍率、セット内の差の SD、速度低下の一致）
    fig_bland_altman_video_imu.png     Bland–Altman（上昇時間・MCV・ピーク・上昇の変位・深さ）
    fig_identity_video_imu.png         IMU と動画の散布図（y = x の線つき）
- 注意: 1 人・1 セットの中の複数レップは独立ではないので、一致限界はやや狭めに出る（参考値）。
+ 注意: 1 人・1 セットの中の複数レップは独立ではないので、レップを独立とみなす一致限界（loa_low・loa_high）は
+       セットが少ないとやや狭めに出る。同じセットのレップが似ることを考えた一致限界（Bland & Altman 2007 の繰り返し測定の方法。
+       *_rm の列、図の点線）も出す（2026-11-28。正面の 35 セットでは、ふつうの計算と小数第 3 位まで同じだった）。どちらも参考値。
 
  使い方:
    python scripts\\compare_video_imu.py                  # 全被験者
@@ -96,7 +99,11 @@ FIG_NOTE = ("図の見方\n"
             "・実線 = ずれの平均（0 から離れるほど、\n"
             "    動画がいつも同じ向きにずれている）\n"
             "・破線 = 95 % のレップが入る範囲\n"
-            "    （1 レップごとの誤差の幅）")
+            "    （1 レップごとの誤差の幅）\n"
+            "・点線 = 同じ範囲を、同じセットのレップが\n"
+            "    似ることを考えて計算し直したもの\n"
+            "    （Bland & Altman 2007 の繰り返し測定の方法。\n"
+            "    破線とほぼ同じ値なら重なって見えない）")
 
 
 # ---------------------------------------------------------------------------
@@ -217,10 +224,52 @@ def agreement(a, b) -> dict:
             "r": r, "ratio": float(b.mean() / a.mean()) if a.mean() != 0 else float("nan")}
 
 
+def agreement_rm(d, sets) -> dict:
+    """繰り返し測定の 95 % 一致限界（Bland & Altman 2007 の、本当の値が同じ人の中でも変わる場合の方法。2026-11-28）。
+    d = レップごとの差（動画 − IMU）、sets = 各レップのセット。同じセットのレップは似るので、レップを独立とみなす
+    agreement の一致限界は狭めに出る。差の分散を「セットの間の分散 ＋ セットの中の分散」として計算し直す:
+      セットの中の平均平方 MS_w = Σ (d − セットの平均)² / (N − n)（どのセットも 1 レップなら 0）
+      セットの間の平均平方 MS_b = Σ m_i (セット i の平均 − 全体の平均)² / (n − 1)
+      セットの間の分散 = max(0, (MS_b − MS_w) / 割る数)、割る数 = (N² − Σ m_i²) / ((n − 1) N)
+      一致限界 = 全体の平均 ± 1.96 √(セットの間の分散 ＋ MS_w)
+    N = レップの数、n = セットの数、m_i = セット i のレップ数。差の平均（バイアス）は agreement と同じ。
+    セットが 1 つだけならセットの間の分散が分からないので NaN"""
+    t = pd.DataFrame({"d": np.asarray(d, float), "g": np.asarray(sets, dtype=object)})
+    t = t[t["d"].notna() & t["g"].notna()]
+    grp = t.groupby("g")["d"]
+    m, mean_i = grp.size().to_numpy(float), grp.mean().to_numpy(float)
+    N, n = len(t), len(m)
+    out = {"n": int(N), "n_sets": int(n), "sd_within": np.nan, "sd_between": np.nan, "sd_rm": np.nan,
+           "loa_low_rm": np.nan, "loa_high_rm": np.nan}
+    if n < 2:
+        return out
+    dbar = float(t["d"].mean())
+    ms_b = float(np.sum(m * (mean_i - dbar) ** 2) / (n - 1))
+    ms_w = float(((t["d"] - grp.transform("mean")) ** 2).sum() / (N - n)) if N > n else 0.0
+    var_b = max(0.0, (ms_b - ms_w) / ((N ** 2 - np.sum(m ** 2)) / ((n - 1) * N)))
+    sd = float(np.sqrt(var_b + ms_w))
+    out.update(sd_within=float(np.sqrt(ms_w)), sd_between=float(np.sqrt(var_b)), sd_rm=sd,
+               loa_low_rm=dbar - 1.96 * sd, loa_high_rm=dbar + 1.96 * sd)
+    return out
+
+
+SET_KEY = ["subject_id", "session_id", "set_no"]     # 1 セットを決める列
+
+
 def summarize(reps: pd.DataFrame) -> pd.DataFrame:
+    """指標ごとの一致度。レップを独立とみなす一致限界（loa_low・loa_high）の後ろに、同じセットのレップが似ることを
+    考えた一致限界の列（agreement_rm: n_sets・sd_within・sd_between・sd_rm・loa_low_rm・loa_high_rm）を足す
+    （2026-11-28。今までの列の値は変えない）。セットの列（session_id・set_no）が無い表では、足す列は NaN"""
+    has_sets = all(c in reps for c in ("session_id", "set_no"))
+    key = reps[[c for c in SET_KEY if c in reps]].astype(str).agg("/".join, axis=1) if has_sets else None
     rows = []
     for k, name, unit, _ in METRICS:
-        rows.append({"metric": k, "name": name, "unit": unit, **agreement(reps[f"imu_{k}"], reps[f"vid_{k}"])})
+        a, b = reps[f"imu_{k}"], reps[f"vid_{k}"]
+        rm = agreement_rm(b - a, key) if has_sets else agreement_rm([], [])
+        rm.pop("n")                                    # レップの数は agreement の n と同じ
+        if not has_sets:
+            rm["n_sets"] = np.nan
+        rows.append({"metric": k, "name": name, "unit": unit, **agreement(a, b), **rm})
     return pd.DataFrame(rows)
 
 
@@ -273,6 +322,12 @@ def fig_bland_altman(reps, summ, out, title=None, note=FIG_NOTE, vid_name="動�
                 ax.axhline(y, color="k", lw=0.9, ls=ls)
             ax_title += (f"\nずれの平均 {s['bias']:+.3f} {unit}、95 % のレップは {s['loa_low']:+.3f}〜{s['loa_high']:+.3f}"
                          f"（n={int(s['n'])}）")
+        # 同じセットのレップが似ることを考えた一致限界（点線。セットが分からない表では引かない。2026-11-28）
+        if not np.isnan(s.get("loa_low_rm", np.nan)):
+            for y in (s["loa_low_rm"], s["loa_high_rm"]):
+                ax.axhline(y, color="k", lw=0.9, ls=":")
+            ax_title += (f"\n同じセットのレップが似ることを考えると {s['loa_low_rm']:+.3f}〜{s['loa_high_rm']:+.3f}"
+                         f"（{int(s['n_sets'])} セット）")
         ax.set_title(ax_title, fontsize=9)
         ax.axhline(0, color="gray", lw=0.6)
         ax.set_xlabel(f"その値の大きさ（IMU と{vid_name}の平均）[{unit}]")
@@ -315,6 +370,13 @@ def fig_identity(reps, summ, out):
 # ---------------------------------------------------------------------------
 # メイン
 # ---------------------------------------------------------------------------
+def print_rm(s):
+    """summarize の 1 行（itertuples）の、同じセットのレップが似ることを考えた一致限界を 1 行で出す"""
+    if not np.isnan(s.loa_low_rm):
+        print(f"         同じセットのレップが似ることを考えると {s.loa_low_rm:+.3f}〜{s.loa_high_rm:+.3f}"
+              f"（{int(s.n_sets)} セット。差の SD {s.sd:.3f} → {s.sd_rm:.3f}）")
+
+
 def eligible_rows(df: pd.DataFrame) -> pd.DataFrame:
     """時刻合わせが合い、IMU・動画のどちらも学習から外れていないセット"""
     keep = []
@@ -390,6 +452,7 @@ def main():
         if s.n >= 2:
             print(f"  {s.name:<6} IMU {s.imu_mean:.3f} / 動画 {s.vid_mean:.3f} {s.unit}  差 {s.bias:+.3f}"
                   f"（95 % 一致限界 {s.loa_low:+.3f}〜{s.loa_high:+.3f}）  r {s.r:.2f}  倍率 {s.ratio:.2f}")
+            print_rm(s)
     vl = sets.dropna(subset=["imu_vl_pct", "vid_vl_pct"])
     if len(sets):
         print(f"  MCV の倍率（セットごと）{sets['mcv_ratio'].min():.2f}〜{sets['mcv_ratio'].max():.2f}、"

@@ -724,6 +724,18 @@ def test_train_runs_end_to_end(tmp_path):
     assert "主結果は「学習: 全 RPE／" in report
     best = joblib.load(out / "best.pkl")
     assert best["train_min_rpe"] is None and best["pred_range"] == [1.0, 10.0]
+    # MAE と差の 95 % 信頼区間（日を単位にしたブートストラップ。2026-11-28）: 主結果の各条件（いちばん良いモデル）
+    ci = pd.read_csv(out / "mae_ci.csv")
+    a_ci = ci[ci["scheme"] == "A_within"].set_index("condition")
+    main_a = res[(res["scheme"] == "A_within") & (res["eval_set"] == a_ci["eval_set"].iloc[0])]
+    best_m = main_a.sort_values("mae").groupby("condition").head(1).set_index("condition")
+    assert set(a_ci.index) == set(best_m.index) and np.allclose(a_ci.loc[best_m.index, "mae"], best_m["mae"])
+    assert (a_ci["ci_low"] < a_ci["ci_high"]).all()
+    dci = pd.read_csv(out / "mae_diff_ci.csv")
+    vb = dci[(dci["scheme"] == "A_within") & (dci["condition"] == "video_vbt")
+             & (dci["ref_condition"] == "mean_rpe")].iloc[0]
+    assert vb["diff"] < 0 and np.isclose(vb["diff"], vb["mae"] - vb["ref_mae"])
+    assert "## MAE の 95 % 信頼区間" in report
 
 
 def test_train_mean_baseline_predicts_training_mean():
@@ -825,6 +837,46 @@ def test_predict_keeps_predictions_in_the_trained_range():
     old = {"model": Fixed(), "feature_cols": ["v"]}
     assert list(pr.predict_dataframe(old, df)["predicted_rpe"]) == [3.2, 7.0, 11.5]
     assert pr.predict_single(old, {"v": 0.9}) == 3.2
+
+
+# ---------------------------------------------------------------------------
+# MAE と、条件どうしの MAE の差の 95 % 信頼区間（日を単位にしたブートストラップ。2026-11-28）
+# ---------------------------------------------------------------------------
+def boot_pred(errors_by_day: dict, condition="x", rpe=7.0) -> pd.DataFrame:
+    """日ごとの誤差のリストから、predictions.csv と同じ形の表を作る（予測 = 申告 ＋ 誤差。フォールド = 日）"""
+    rows = []
+    for day, errs in errors_by_day.items():
+        for i, e in enumerate(errs):
+            rows.append({"condition": condition, "subject_id": "S001", "session_id": day, "set_no": i + 1,
+                         "fold": f"S001/{day}", "rpe": rpe, "pred": rpe + e})
+    return pd.DataFrame(rows)
+
+
+def test_mae_ci_resamples_days_not_sets():
+    """同じ日のセットはまとめて選び直す（同じ日のセットは似るため）。1 日目は誤差 0、2 日目は誤差 2 の 10 セットずつなら、
+    選び直した MAE は 0・1・2 のどれかなので、95 % 信頼区間は 0〜2（セットを 1 つずつ選び直すと 0.6〜1.4 くらいに狭く出る）"""
+    import train_rpe_model as trm
+    p = boot_pred({"SES001": [0.0] * 10, "SES002": [2.0] * 10})
+    r = trm.mae_ci(p, n_boot=4000, seed=0)
+    assert np.isclose(r["mae"], 1.0) and (r["n"], r["n_units"]) == (20, 2)
+    assert np.isclose(r["ci_low"], 0.0) and np.isclose(r["ci_high"], 2.0)
+
+
+def test_mae_diff_ci_is_paired_and_reproducible():
+    """差は同じセットの予測どうしで比べる。同じ予測なら差は 0、はっきり良い条件なら区間は 0 をまたがない。
+    片方にしか無いセットは使わない。同じ乱数の種なら同じ結果"""
+    import train_rpe_model as trm
+    rng = np.random.default_rng(0)
+    days = {f"SES{d:03d}": list(rng.normal(0, 1.0, 3)) for d in range(1, 10)}
+    ref = boot_pred(days, "ref")
+    r = trm.mae_diff_ci(boot_pred(days, "x"), ref, n_boot=2000, seed=0)
+    assert r["diff"] == 0.0 and r["ci_low"] == 0.0 and r["ci_high"] == 0.0
+    good = boot_pred({d: [e * 0.2 for e in es] for d, es in days.items()}, "good")    # 誤差が 5 分の 1
+    r = trm.mae_diff_ci(good, ref, n_boot=2000, seed=0)
+    assert r["diff"] < 0 and r["ci_high"] < 0 and (r["n"], r["n_units"]) == (27, 9)
+    assert trm.mae_diff_ci(good, ref, n_boot=2000, seed=0) == r             # 同じ種なら同じ
+    r2 = trm.mae_diff_ci(good.iloc[1:], ref, n_boot=2000, seed=0)           # good に無いセットは ref からも外す
+    assert r2["n"] == 26 and np.isclose(r2["ref_mae"], (ref.iloc[1:]["pred"] - ref.iloc[1:]["rpe"]).abs().mean())
 
 
 # ---------------------------------------------------------------------------
@@ -1447,6 +1499,98 @@ def test_bland_altman_figure_keeps_its_title(tmp_path, monkeypatch):
     cv.fig_bland_altman(rows, summ, tmp_path / "front.png")
     cv.fig_bland_altman(rows, summ, tmp_path / "side.png", title="横の題")
     assert seen == ["動画（肩）と IMU（バー）のレップごとの一致（Bland–Altman 図、参考値）", "横の題"]
+
+
+# ---------------------------------------------------------------------------
+# 繰り返し測定の一致限界（Bland & Altman 2007）。1 セットに何レップもあり、同じセットのレップは似るので、
+# レップを独立とみなす今の一致限界は狭めに出る（2026-11-28）
+# ---------------------------------------------------------------------------
+def reps_with_set_offsets(n_sets=6, n_reps=5, seed=1) -> pd.DataFrame:
+    """セットごとにずれ方が違い（SD 0.03）、セットの中ではそろう（SD 0.005）レップの表。動画 − IMU の平均は +0.04"""
+    import compare_video_imu as cv
+    rng = np.random.default_rng(seed)
+    rows = []
+    for s in range(n_sets):
+        off = rng.normal(0, 0.03)
+        for rep in range(1, n_reps + 1):
+            row = {"subject_id": "S001", "session_id": f"SES{s // 2 + 1:03d}", "set_no": s % 2 + 1, "rep": rep}
+            for k, _, _, _ in cv.METRICS:
+                a = rng.uniform(0.3, 0.6)
+                row[f"imu_{k}"], row[f"vid_{k}"] = a, a + 0.04 + off + rng.normal(0, 0.005)
+                row[f"diff_{k}"] = row[f"vid_{k}"] - row[f"imu_{k}"]
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def test_rm_limits_of_agreement_match_hand_calculation():
+    """3 セット × 4 レップ。セットごとにずれ方が違い（平均 +0.11・+0.01・+0.06）、セットの中では ±0.01。手で計算した値:
+    セットの中の平均平方 MS_w = 0.0012 / 9、セットの間の平均平方 MS_b = 0.02 / 2 = 0.01、
+    割る数 = (12² − 3 × 4²) / ((3 − 1) × 12) = 4、セットの間の分散 = (MS_b − MS_w) / 4、差の分散 = それ ＋ MS_w = 0.0026"""
+    import compare_video_imu as cv
+    d = [0.10, 0.12, 0.10, 0.12, 0.00, 0.02, 0.00, 0.02, 0.05, 0.07, 0.05, 0.07]
+    sets = ["a"] * 4 + ["b"] * 4 + ["c"] * 4
+    r = cv.agreement_rm(d, sets)
+    assert (r["n"], r["n_sets"]) == (12, 3)
+    assert np.isclose(r["sd_within"] ** 2, 0.0012 / 9)
+    assert np.isclose(r["sd_between"] ** 2, (0.01 - 0.0012 / 9) / 4)
+    assert np.isclose(r["sd_rm"], np.sqrt(0.0026))
+    assert np.isclose(r["loa_low_rm"], 0.06 - 1.96 * np.sqrt(0.0026))
+    assert np.isclose(r["loa_high_rm"], 0.06 + 1.96 * np.sqrt(0.0026))
+    plain = np.std(d, ddof=1)                          # 今の方法（レップを独立とみなす）
+    assert np.isclose(plain, np.sqrt(0.0212 / 11)) and r["sd_rm"] > plain
+
+
+def test_rm_limits_of_agreement_edge_cases():
+    """どのセットも 1 レップなら今の方法と同じ。セットの間の分散は負にしない。1 セットだけならセットの間が分からない（NaN）"""
+    import compare_video_imu as cv
+    d = np.random.default_rng(0).normal(0.04, 0.02, 10)
+    r = cv.agreement_rm(d, list(range(10)))
+    assert np.isclose(r["sd_rm"], np.std(d, ddof=1)) and r["sd_within"] == 0.0
+    # セットの平均がそろっている（セットの間のばらつきがセットの中より小さい）→ セットの間の分散は 0
+    r = cv.agreement_rm([0.0, 0.2, 0.1, 0.1, 0.0, 0.2], ["a", "a", "b", "b", "c", "c"])
+    assert r["sd_between"] == 0.0 and np.isclose(r["sd_within"] ** 2, 0.04 / 3) and np.isclose(r["sd_rm"], r["sd_within"])
+    r = cv.agreement_rm([0.1, 0.2, 0.3], ["a"] * 3)
+    assert r["n_sets"] == 1 and np.isnan(r["sd_rm"]) and np.isnan(r["loa_low_rm"])
+    r = cv.agreement_rm([0.1, np.nan, 0.3, 0.2], ["a", "a", "b", "b"])     # 欠けた値は除く
+    assert (r["n"], r["n_sets"]) == (3, 2)
+
+
+def test_summarize_adds_rm_limits_by_set():
+    """summarize は、セット（被験者・日・セット番号）のまとまりを考えた一致限界の列を足す。今の列の値は変えない。
+    セットの列が無い表では、まとまりが分からないので NaN"""
+    import compare_video_imu as cv
+    reps = reps_with_set_offsets()
+    s = cv.summarize(reps).set_index("metric")
+    key = reps["subject_id"] + "/" + reps["session_id"] + "/" + reps["set_no"].astype(str)
+    for k, _, _, _ in cv.METRICS:
+        plain = cv.agreement(reps[f"imu_{k}"], reps[f"vid_{k}"])
+        assert np.isclose(s.loc[k, "loa_low"], plain["loa_low"]) and np.isclose(s.loc[k, "sd"], plain["sd"])
+        rm = cv.agreement_rm(reps[f"vid_{k}"] - reps[f"imu_{k}"], key)
+        assert s.loc[k, "n_sets"] == 6 and np.isclose(s.loc[k, "loa_high_rm"], rm["loa_high_rm"])
+        assert s.loc[k, "sd_rm"] > s.loc[k, "sd"]          # セットごとのずれが大きいので、今の方法より広い
+    s2 = cv.summarize(reps.drop(columns=["session_id", "set_no"])).set_index("metric")
+    assert np.isnan(s2.loc["mcv", "sd_rm"]) and np.isclose(s2.loc["mcv", "sd"], s.loc["mcv", "sd"])
+
+
+def test_bland_altman_figure_shows_rm_limits(tmp_path, monkeypatch):
+    """図の各パネルの題に、繰り返し測定を考えた 95 % の範囲も書き、点線を引く。セットが分からない表では書かない"""
+    import matplotlib.figure
+    import compare_video_imu as cv
+    reps = reps_with_set_offsets()
+    seen = []
+    save = matplotlib.figure.Figure.savefig
+
+    def spy(fig, *a, **k):
+        seen.append([(ax.get_title(), sum(ln.get_linestyle() == ":" for ln in ax.get_lines())) for ax in fig.axes])
+        return save(fig, *a, **k)
+    monkeypatch.setattr(matplotlib.figure.Figure, "savefig", spy)
+    cv.fig_bland_altman(reps, cv.summarize(reps), tmp_path / "a.png")
+    no_sets = reps.drop(columns=["session_id", "set_no"])
+    cv.fig_bland_altman(no_sets, cv.summarize(no_sets), tmp_path / "b.png")
+    s = cv.summarize(reps).set_index("metric").loc["mcv"]
+    mcv_title, n_dotted = seen[0][1]                       # 2 枚目のパネル = MCV
+    assert f"{s['loa_low_rm']:+.3f}〜{s['loa_high_rm']:+.3f}" in mcv_title and "6 セット" in mcv_title and n_dotted == 2
+    assert all("セット" not in t and n == 0 for t, n in seen[1][:5])
 
 
 # ---------------------------------------------------------------------------

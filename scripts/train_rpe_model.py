@@ -53,6 +53,9 @@
    results.csv        方式 × 条件 × モデル × 学習の範囲 × 評価の範囲 の MAE / RMSE / ±0.5・±1.0 以内率
    curves.csv         方式 C・D の k ごとの結果（学習の範囲・評価の範囲つき）
    predictions.csv    全予測（どのフォールドで予測したか付き）
+   mae_ci.csv         主結果の各条件（いちばん良いモデル）の MAE と 95 % 信頼区間（日 / 人を単位にしたブートストラップ。
+                      --n-boot 回・--seed。2026-11-28）
+   mae_diff_ci.csv    条件どうしの MAE の差（すべての組。同じセットの予測どうしで比べる）と 95 % 信頼区間
    fig_*.png          比較の棒グラフ、学習曲線、散布図、特徴量重要度
    <条件>__<モデル>.pkl, best.pkl   主結果の学習の範囲のセット全部で学習し直したモデル（predict_rpe.py 用。
                                     train_min_rpe = 学習に使った RPE の下限、pred_range = 予測を収める範囲、を持つ）
@@ -62,6 +65,7 @@
    python scripts\\train_rpe_model.py --with-context
    python scripts\\train_rpe_model.py --input outputs\\features_all.csv --kmax 6
    python scripts\\train_rpe_model.py --train-min-rpe 5 --eval-min-rpe 6   # 既定値
+   python scripts\\train_rpe_model.py --n-boot 5000 --seed 0               # 信頼区間の選び直しの回数・乱数の種（既定値）
 
  依存: pip install numpy pandas scikit-learn matplotlib joblib
 =============================================================================
@@ -394,6 +398,80 @@ def summarize(pred: pd.DataFrame, eval_sets: dict) -> pd.DataFrame:
     return res.sort_values(["scheme", "train_set", "eval_set", "mae"])
 
 
+# ---------------------------------------------------------------------------
+# MAE と、条件どうしの MAE の差の 95 % 信頼区間（2026-11-28）
+#   フォールド（A = 人ごとの日、B = 人）を単位にしたブートストラップ: フォールドを、戻しながら同じ数だけ選び直して
+#   MAE を計算し直すことをくり返し、真ん中の 95 % を区間にする。同じ日のセットは似るので、日をまとめて選び直す
+#   （セットを 1 つずつ選び直すと区間が狭く出る）
+# ---------------------------------------------------------------------------
+PAIR_KEY = ["subject_id", "session_id", "set_no"]   # 条件どうしの差は、同じセットの予測どうしで比べる
+CI_REFS = [BASELINE_COND, "context", "video_lrv"]   # report.md の表で差を出す相手（mae_diff_ci.csv はすべての組）
+UNIT_NAME = {"A_within": "日", "B_loso": "人"}       # 選び直す単位（= フォールド）
+
+
+def boot_weights(n_units: int, n_boot: int, seed: int) -> np.ndarray:
+    """選び直しの重み（n_boot × n_units）: 各回で、それぞれのフォールドが何回選ばれたか（1 回の合計は n_units）"""
+    rng = np.random.default_rng(seed)
+    return rng.multinomial(n_units, np.full(n_units, 1.0 / n_units), size=n_boot).astype(float)
+
+
+def boot_interval(num: np.ndarray, den: np.ndarray, n_boot: int, seed: int):
+    """フォールドごとの合計 num とセットの数 den から、選び直した Σnum / Σden の 2.5・97.5 パーセンタイル。
+    フォールドが 1 つだけなら選び直せないので NaN"""
+    if len(den) < 2:
+        return np.nan, np.nan
+    w = boot_weights(len(den), n_boot, seed)
+    lo, hi = np.percentile((w @ num) / (w @ den), [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def mae_ci(p: pd.DataFrame, n_boot: int = 5000, seed: int = 0) -> dict:
+    """MAE と 95 % 信頼区間（フォールドを単位にしたブートストラップ）。p は predictions.csv の 1 条件・1 モデルの行
+    （rpe・pred・fold）。n = セットの数、n_units = フォールドの数（A = 日、B = 人）"""
+    g = p.assign(ae=(p["pred"] - p["rpe"]).abs()).groupby("fold")["ae"].agg(["sum", "size"])
+    s, c = g["sum"].to_numpy(float), g["size"].to_numpy(float)
+    lo, hi = boot_interval(s, c, n_boot, seed)
+    return {"n": int(c.sum()), "n_units": int(len(g)), "mae": float(s.sum() / c.sum()) if c.sum() else np.nan,
+            "ci_low": lo, "ci_high": hi}
+
+
+def mae_diff_ci(px: pd.DataFrame, pr: pd.DataFrame, n_boot: int = 5000, seed: int = 0) -> dict:
+    """MAE の差（px の条件 − pr の条件）と 95 % 信頼区間。マイナスなら px の条件の方が当たる。
+    両方で予測したセットだけを、同じセットの予測どうしで比べ、選び直しも両方に同じものを当てる（フォールドを単位に）。
+    mae・ref_mae はそのセットだけで計算した MAE（片方にしか無いセットがあると results.csv の MAE と少し違う）"""
+    m = px[PAIR_KEY + ["fold", "rpe", "pred"]].merge(pr[PAIR_KEY + ["pred"]], on=PAIR_KEY, suffixes=("", "_ref"))
+    m["ae"], m["ae_ref"] = (m["pred"] - m["rpe"]).abs(), (m["pred_ref"] - m["rpe"]).abs()
+    g = m.groupby("fold").agg(s=("ae", "sum"), sr=("ae_ref", "sum"), c=("ae", "size"))
+    s, sr, c = (g[k].to_numpy(float) for k in ("s", "sr", "c"))
+    n = c.sum()
+    mae, ref = (float(s.sum() / n), float(sr.sum() / n)) if n else (np.nan, np.nan)
+    lo, hi = boot_interval(s - sr, c, n_boot, seed)
+    return {"n": int(n), "n_units": int(len(g)), "mae": mae, "ref_mae": ref, "diff": mae - ref,
+            "ci_low": lo, "ci_high": hi}
+
+
+def ci_tables(pred: pd.DataFrame, res_main: pd.DataFrame, train_set: str, eval_set: str, eval_min,
+              n_boot: int, seed: int):
+    """主結果の各条件（その条件でいちばん良いモデル）の MAE の 95 % 信頼区間（mae_ci.csv の表）と、
+    条件どうしの差のすべての組の 95 % 信頼区間（mae_diff_ci.csv の表）"""
+    ci_rows, diff_rows = [], []
+    for sch in res_main["scheme"].unique():
+        best = res_main[res_main["scheme"] == sch].sort_values("mae").groupby("condition").head(1)
+        preds = {}
+        for cond, model in zip(best["condition"], best["model"]):
+            p = pred[(pred["scheme"] == sch) & (pred["condition"] == cond) & (pred["model"] == model)
+                     & (pred["train_set"] == train_set)]
+            preds[cond] = (model, p if eval_min is None else p[p["rpe"] >= eval_min])
+        base = dict(scheme=sch, train_set=train_set, eval_set=eval_set)
+        for cond, (model, p) in preds.items():
+            ci_rows.append(dict(base, condition=cond, model=model, **mae_ci(p, n_boot, seed)))
+            for ref, (ref_model, rp) in preds.items():
+                if ref != cond:
+                    diff_rows.append(dict(base, condition=cond, model=model, ref_condition=ref, ref_model=ref_model,
+                                          **mae_diff_ci(p, rp, n_boot, seed)))
+    return pd.DataFrame(ci_rows), pd.DataFrame(diff_rows)
+
+
 def importance_on_folds(df, cond, scheme, min_sessions, train_min=None):
     """テスト側フォールドでの permutation importance の平均（学習データでの過大評価を避ける）。
     学習は主結果と同じ範囲（train_min 以上の RPE のセットだけ。None なら全部）"""
@@ -566,6 +644,14 @@ class Log(list):
             self.append(msg)
 
 
+def fmt_ci(v, lo, hi, signed=False) -> str:
+    """「0.53（0.38〜0.70）」の形（signed なら + / − を付ける）。区間が無ければ値だけ"""
+    f = "{:+.2f}" if signed else "{:.2f}"
+    if pd.isna(lo) or pd.isna(hi):
+        return f.format(v)
+    return f"{f.format(v)}（{f.format(lo)}〜{f.format(hi)}）"
+
+
 def md_table(df: pd.DataFrame) -> str:
     cols = list(df.columns)
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
@@ -586,6 +672,8 @@ def main():
                     help="比較用に「この RPE 以上だけで学習」した版も作る（既定 5）")
     ap.add_argument("--eval-min-rpe", type=float, default=6.0,
                     help="主結果の評価範囲: この RPE 以上のセット（既定 6）")
+    ap.add_argument("--n-boot", type=int, default=5000, help="MAE の 95 %% 信頼区間の選び直しの回数（既定 5000）")
+    ap.add_argument("--seed", type=int, default=0, help="〃 の乱数の種（既定 0。同じ種なら同じ区間）")
     args = ap.parse_args()
 
     df = pd.read_csv(args.input)
@@ -660,6 +748,13 @@ def main():
             return t
         return t[(t["train_set"] == main_train) & (t["eval_set"] == main_eval)]
     res_main, curves_main = main_view(res), main_view(curves)
+    # MAE と差の 95 % 信頼区間（フォールド = 日 / 人を単位にしたブートストラップ。2026-11-28）
+    ci_tab = diff_tab = pd.DataFrame()
+    if not res_main.empty:
+        ci_tab, diff_tab = ci_tables(pred, res_main, main_train, main_eval, eval_sets[main_eval],
+                                     args.n_boot, args.seed)
+        ci_tab.to_csv(out_dir / "mae_ci.csv", index=False, encoding="utf-8-sig")
+        diff_tab.to_csv(out_dir / "mae_diff_ci.csv", index=False, encoding="utf-8-sig")
     # 図の題と表の見出しに、学習と評価の範囲を書く（学習の範囲が違う図・表を取り違えないため。2026-11-17。
     # それまでは評価の範囲だけだった）。幅の狭い図（棒グラフ・散布図）は題が長くなるので改行する
     eval_note = f"（学習: {label_train(main_train)}／評価: {label_eval(main_eval)}）"
@@ -758,6 +853,33 @@ def main():
                                                              "mae", "rmse", "hit05", "hit10"]]), ""]
             if sch in figs:
                 lines += [f"![]({figs[sch]})", ""]
+    # MAE と差の 95 % 信頼区間（2026-11-28）
+    if not ci_tab.empty:
+        lines += [f"## MAE の 95 % 信頼区間（ブートストラップ）{eval_note}", "",
+                  "MAE（予測と申告の差の平均）が、どの日（汎用の評価では人）のデータだったかでどのくらい変わるかを見た。"
+                  f"日（人）を、戻しながら同じ数だけ選び直して MAE を計算し直すことを {args.n_boot} 回くり返し"
+                  f"（乱数の種 {args.seed}）、真ん中の 95 % を区間にした。同じ日のセットは似るので、日をまとめて選び直す"
+                  "（セットを 1 つずつ選び直すと区間が狭く出る）。各条件は上の表でいちばん良いモデル。", "",
+                  "「− mean_rpe」などの列は、その条件の MAE から相手の MAE を引いた差（マイナスならその条件の方が当たる）と、"
+                  "その 95 % 信頼区間。両方で予測したセットだけを同じセットの予測どうしで比べ、選び直しも両方に同じものを当てる。"
+                  "区間が 0 をまたいでいれば、どちらが良いとは言えない。すべての組は `mae_diff_ci.csv`。", ""]
+        for sch, t in titles.items():
+            r = ci_tab[ci_tab["scheme"] == sch]
+            if r.empty:
+                continue
+            unit = UNIT_NAME[sch]
+            d = diff_tab[diff_tab["scheme"] == sch] if not diff_tab.empty else diff_tab
+            tab = pd.DataFrame({"condition": r["condition"].to_numpy(), "model": r["model"].to_numpy(),
+                                "n": r["n"].to_numpy(), f"{unit}の数": r["n_units"].to_numpy(),
+                                "MAE（95 % 信頼区間）": [fmt_ci(*v) for v in zip(r["mae"], r["ci_low"], r["ci_high"])]})
+            for ref in ([c for c in CI_REFS if c in set(r["condition"])] if not d.empty else []):
+                cell = {x.condition: fmt_ci(x.diff, x.ci_low, x.ci_high, signed=True)
+                        for x in d[d["ref_condition"] == ref].itertuples()}
+                tab[f"− {ref}"] = [cell.get(c, "—") for c in tab["condition"]]
+            lines += [f"### {t}（{unit}を単位に選び直す）", "", md_table(tab), ""]
+        lines += ["- 区間は粗い（参考値）。選び直す単位（日・人）が少ないと、区間はやや狭く出やすい。",
+                  "- 各条件のいちばん良いモデルを同じデータで選んでいるので、MAE も差も実際より少し良く見える。",
+                  "- 比べる組が多いと、たまたま 0 をまたがない組も出る。結論には前もって決めた比べ方だけを使う。", ""]
     # 学習データの範囲 × 評価の範囲（各条件で、主結果がいちばん良いモデル）
     if not res.empty and (len(train_sets) > 1 or len(eval_sets) > 1):
         lines += ["## 学習データの範囲の比較（RPE 5 未満の軽いセットを学習に入れるか）", "",

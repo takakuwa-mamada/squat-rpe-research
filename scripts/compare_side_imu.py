@@ -29,7 +29,7 @@
 
  出力（outputs/。列の vid_ は横の動画、imu_ は IMU）:
    rep_compare_side_imu.csv          1 行 = 1 レップ
-   rep_compare_side_imu_summary.csv  指標ごとの差・95 % 一致限界・r・倍率
+   rep_compare_side_imu_summary.csv  指標ごとの差・95 % 一致限界・r・倍率、繰り返し測定の一致限界（*_rm。compare_video_imu.summarize）
    rep_compare_side_imu_sets.csv     1 行 = 1 セット（MCV の倍率、物差し、時刻合わせなど）
    fig_bland_altman_side_imu.png
  判定: セットごとの MCV の倍率（横 ÷ IMU）の平均と 95 % 信頼区間（t 分布。同じセットのレップは独立でないので
@@ -89,7 +89,11 @@ SIDE_NOTE = ("図の見方\n"
              "・横軸 = その値の大きさ（2 つの平均）\n"
              "・実線 = ずれの平均（0 から離れるほど、\n"
              "    いつも同じ向きにずれている）\n"
-             "・破線 = 95 % のレップが入る範囲")
+             "・破線 = 95 % のレップが入る範囲\n"
+             "・点線 = 同じ範囲を、同じセットのレップが\n"
+             "    似ることを考えて計算し直したもの\n"
+             "    （Bland & Altman 2007 の繰り返し測定の方法。\n"
+             "    破線とほぼ同じ値なら重なって見えない）")
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +398,7 @@ def main():
         if s.n >= 2:
             print(f"  {s.name:<6} IMU {s.imu_mean:.3f} / 横 {s.vid_mean:.3f} {s.unit}  差 {s.bias:+.3f}"
                   f"（95 % 一致限界 {s.loa_low:+.3f}〜{s.loa_high:+.3f}）  r {s.r:.2f}  倍率 {s.ratio:.2f}")
+            cvi.print_rm(s)
     print(f"  時刻合わせの確認: 底の時刻の差 中央値 {reps['bottom_gap_s'].median():+.3f} s"
           f"（{reps['bottom_gap_s'].min():+.2f}〜{reps['bottom_gap_s'].max():+.2f}）")
 
