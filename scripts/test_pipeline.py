@@ -736,6 +736,20 @@ def test_train_runs_end_to_end(tmp_path):
              & (dci["ref_condition"] == "mean_rpe")].iloc[0]
     assert vb["diff"] < 0 and np.isclose(vb["diff"], vb["mae"] - vb["ref_mae"])
     assert "## MAE の 95 % 信頼区間" in report
+    # 分析計画（docs/分析計画.md §3・§4）の、前回の申告から当てる P（prev_e1rm）と時系列に沿った評価（2026-12-01）
+    t = res[res["scheme"] == "T_timeseries"]
+    assert set(zip(t["condition"], t["model"])) == {("video_lrv", "linear"), ("prev_e1rm", "epley"),
+                                                    ("mean_rpe", "mean"), ("context", "linear"),
+                                                    ("video_all", "ridge"), ("imu_lrv", "linear")}
+    assert not (pred[pred["scheme"] == "T_timeseries"]["session_id"] == "SES001").any()    # 1 日目は当てない
+    assert "prev_e1rm" in set(a["condition"])                                               # A にも出す
+    assert "prev_e1rm" not in set(pred[pred["scheme"] == "B_loso"]["condition"]) | set(curves["condition"])
+    assert not (out / "prev_e1rm__epley.pkl").exists()                                      # 学習しないので保存しない
+    pc = pd.read_csv(out / "plan_comparisons.csv")
+    assert list(pc[pc["scheme"] == "T_timeseries"]["comparison"]) == ["V − P", "V − M", "V − C", "F − V", "I − V"]
+    assert (pc["wins"] + pc["losses"] + pc["ties"] == pc["n_units"]).all()
+    assert {"wins", "losses", "ties"} <= set(dci.columns)
+    assert "## 分析計画の比べ方" in report and "## T. 時系列に沿った評価" in report
 
 
 def test_train_mean_baseline_predicts_training_mean():
@@ -877,6 +891,179 @@ def test_mae_diff_ci_is_paired_and_reproducible():
     assert trm.mae_diff_ci(good, ref, n_boot=2000, seed=0) == r             # 同じ種なら同じ
     r2 = trm.mae_diff_ci(good.iloc[1:], ref, n_boot=2000, seed=0)           # good に無いセットは ref からも外す
     assert r2["n"] == 26 and np.isclose(r2["ref_mae"], (ref.iloc[1:]["pred"] - ref.iloc[1:]["rpe"]).abs().mean())
+
+
+def test_mae_diff_ci_counts_days_won_and_lost():
+    """日ごとの勝ち負け（分析計画 §5。2026-12-01）: 両方で予測したセットだけで日ごとの MAE を比べ、左の当て方の方が
+    小さい日・大きい日・同じ日を数える。計算の丸めでわずかに違うだけの日（誤差 0.7・0.1 と 0.4・0.4。どちらも MAE 0.4）は
+    引き分け。片方にしか無い日は数えない。±1 以内の割合も同じセットで出す"""
+    import train_rpe_model as trm
+    x = boot_pred({"SES001": [0.0, 0.5], "SES002": [2.0, 2.0], "SES003": [0.7, 0.1], "SES004": [0.2, -0.2],
+                   "SES005": [3.0]}, "x")
+    ref = boot_pred({"SES001": [1.0, 1.0], "SES002": [1.0, -1.0], "SES003": [0.4, 0.4], "SES004": [0.5, 0.5],
+                     "SES006": [0.0]}, "ref")
+    r = trm.mae_diff_ci(x, ref, n_boot=500, seed=0)
+    assert (r["wins"], r["losses"], r["ties"], r["n_units"]) == (2, 1, 1, 4)
+    assert np.isclose(r["hit10"], 6 / 8) and np.isclose(r["ref_hit10"], 1.0)
+
+
+# ---------------------------------------------------------------------------
+# 分析計画（docs/分析計画.md。2026-11-29 確定）の §12 の 1（2026-12-01）: 前回の申告から 1RM を出して当てる方法（P）、
+# 時系列に沿った評価、点数を付ける日の範囲、分析計画の比べ方の表
+# ---------------------------------------------------------------------------
+def p_set(date, weight, reps, rpe, planned=None, session=None, **extra) -> dict:
+    """1 セット（重さ・実際に挙げた回数・予定の回数・RPE）。planned を省くと予定の回数 = 実際の回数"""
+    return {"subject_id": "S001", "session_id": session or "SES" + date[-2:], "date": date, "set_no": 1,
+            "weight_kg": weight, "reps_completed": reps, "reps_planned": reps if planned is None else planned,
+            "rpe": rpe, **extra}
+
+
+def test_prev_e1rm_uses_the_nearest_earlier_day_with_rpe6():
+    """P（分析計画 §3）: 当てる日より前で RPE 6 以上のセットがあるいちばん近い日（前回）の、各セットの
+    推定 1RM = 重さ × (1 + (回数 + (10 − RPE)) ÷ 30) の中央値から、予測 RPE = 10 − (30 × (推定 1RM ÷ 重さ − 1) − 回数)。
+    5〜10 に収める。回数は実際に挙げた回数（無ければ予定の回数）、重さか回数が無いセットは当てない（NaN）。
+    期待値は手で計算した: 前回（10/05）の推定 1RM は 117・120・130 で中央値 120（平均なら 122.3）"""
+    import train_rpe_model as trm
+    nan = np.nan
+    train = pd.DataFrame([
+        p_set("2026-10-01", 125, 5, 9.0),       # 古い日（推定 1RM 150）: 前回ではない
+        p_set("2026-10-05", 90, 5, 6.0),        # 前回: 117
+        p_set("2026-10-05", 100, 5, 9.0),       #       120
+        p_set("2026-10-05", 104, 5, 7.5),       #       130
+        p_set("2026-10-05", 150, 3, 5.0),       #       RPE 5 は使わない（使うと 190 が入る）
+        p_set("2026-10-08", 100, 5, 5.0),       # RPE 6 以上のセットが無い日は前回にしない
+        p_set("2026-10-12", 160, 5, 7.5),       # 当てる日より後の日（推定 1RM 200）は使わない
+    ])
+    test = pd.DataFrame([
+        p_set("2026-10-10", 100, 5, 7.0),             # 10 − (30 × 0.2 − 5) = 9
+        p_set("2026-10-10", 96, 6, 7.0),              # 10 − (30 × 0.25 − 6) = 8.5
+        p_set("2026-10-10", 80, 5, 7.0),              # 10 − (30 × 0.5 − 5) = 0 → 5
+        p_set("2026-10-10", 125, 3, 7.0),             # 10 − (30 × (−0.04) − 3) = 14.2 → 10
+        p_set("2026-10-10", 100, nan, 7.0, planned=5),  # 実際の回数が無い → 予定の 5 回で 9
+        p_set("2026-10-10", nan, 5, 7.0),             # 重さが無い → 当てない
+    ])
+    pred = trm.predict_prev_e1rm(train, test)
+    assert np.allclose(pred[:5], [9.0, 8.5, 5.0, 10.0, 9.0]) and np.isnan(pred[5])
+    # 評価の中で使う入口（fit_predict）でも同じ。学習の範囲が全 RPE（下限 1）でも、P は 5〜10 に収める
+    res, _ = trm.fit_predict("epley", [], train, test, clip_lo=1.0)
+    assert np.allclose(res[0][:5], [9.0, 8.5, 5.0, 10.0, 9.0])
+    # 当てる日より前の日が無ければ当てない
+    assert trm.predict_prev_e1rm(train, test.assign(date="2026-09-30")) is None
+    assert trm.fit_predict("epley", [], train, test.assign(date="2026-09-30"))[0] is None
+
+
+def timeseries_days() -> pd.DataFrame:
+    """1 人・4 日（10/01・10/03・10/06・10/09）。1 日目の RPE 9 のセットは動画が使えない（足元が切れている）。
+    動画・IMU の速度は、速いほど RPE が低い"""
+    sets = {"2026-10-01": [(80, 5, 4.0), (90, 5, 5.0), (90, 5, 6.0), (100, 5, 9.0), (104, 5, 7.5)],
+            "2026-10-03": [(100, 5, 8.0), (96, 6, 8.0), (110, 3, 9.0)],
+            "2026-10-06": [(100, 5, 7.0), (105, 4, 8.5), (110, 3, 9.5)],
+            "2026-10-09": [(95, 5, 6.0), (105, 5, 8.0), (110, 5, 9.0)]}
+    rows = []
+    for i, (date, ss) in enumerate(sets.items()):
+        for j, (w, n, rpe) in enumerate(ss):
+            v = 0.9 - 0.06 * rpe
+            rows.append(p_set(date, w, n, rpe, session=f"SES{i + 1:03d}", set_no=j + 1, pct_1rm=w / 1.5,
+                              pose_first_rep_mcv_bl=v + 0.1, pose_last_rep_mcv_bl=v, imu_first_rep_mcv_mps=1.2 * v + 0.1,
+                              imu_last_rep_mcv_mps=1.2 * v, excl_imu="",
+                              excl_video="足元が切れている" if (i, rpe) == (0, 9.0) else ""))
+    return pd.DataFrame(rows)
+
+
+def test_timeseries_trains_only_on_earlier_days():
+    """時系列に沿った評価（分析計画 §4 の主）: 日を 1 日ずつ、その日より前のすべての日だけで学習して当てる（後の日は使わない。
+    1 日目は当てない）。当て方は分析計画の 6 つで、モデルは計画で決めたもの。
+    平均を答えるだけ（M）の予測は手で計算した: 学習 RPE 5 以上なら 10/03 は 1 日目の 5・6・9・7.5 の平均 6.875、
+    10/06 は 1〜2 日目の平均 7.5（全 RPE なら 10/03 は 4 を入れた 6.3）。
+    P は動画が使えないセットも前回のセットに使う（10/03 は 117・120・130 の中央値 120 から 9・8.5・10）。
+    P は学習しないので、日を 1 つずつ外す評価（A）でも予測は同じ"""
+    import train_rpe_model as trm
+    df = timeseries_days()
+    conds = trm.build_conditions(df, with_context=False)
+    t = pd.DataFrame(trm.scheme_timeseries(df, conds, {"all": None, "rpe>=5": 5.0}, trm.Log()))
+    assert set(t["scheme"]) == {"T_timeseries"}
+    assert set(zip(t["condition"], t["model"])) == {("video_lrv", "linear"), ("prev_e1rm", "epley"),
+                                                    ("mean_rpe", "mean"), ("context", "linear"),
+                                                    ("video_all", "ridge"), ("imu_lrv", "linear")}
+    assert "SES001" not in set(t["session_id"])                                   # 1 日目は当てない
+    assert (t["fold"] == "S001/" + t["session_id"]).all()
+    mean = t[(t["condition"] == "mean_rpe") & (t["train_set"] == "rpe>=5")].groupby("session_id")["pred"]
+    assert np.allclose(mean.min()[["SES002", "SES003"]], [6.875, 7.5])
+    assert np.allclose(mean.max()[["SES002", "SES003"]], [6.875, 7.5])
+    mean_all = t[(t["condition"] == "mean_rpe") & (t["train_set"] == "all") & (t["session_id"] == "SES002")]
+    assert np.allclose(mean_all["pred"], 6.3)
+    p = t[(t["condition"] == "prev_e1rm") & (t["train_set"] == "rpe>=5")].sort_values(["session_id", "set_no"])
+    assert np.allclose(p[p["session_id"] == "SES002"]["pred"], [9.0, 8.5, 10.0])
+    a = pd.DataFrame(trm.scheme_within(df, conds, {"rpe>=5": 5.0}, 3, trm.Log()))
+    pa = a[a["condition"] == "prev_e1rm"].sort_values(["session_id", "set_no"])
+    assert list(pa["session_id"].unique()) == ["SES002", "SES003", "SES004"]       # A でも 1 日目は当てない
+    assert np.allclose(pa["pred"], p["pred"])
+    # 点数を付ける日を選ぶ（10/04〜10/08 → 10/06 だけ）。学習には範囲より前の日も使う
+    df2 = trm.mark_scored(timeseries_days(), "2026-10-04", "2026-10-08")
+    t2 = pd.DataFrame(trm.scheme_timeseries(df2, conds, {"rpe>=5": 5.0}, trm.Log()))
+    assert set(t2["session_id"]) == {"SES003"}
+    assert np.allclose(t2[t2["condition"] == "mean_rpe"]["pred"], 7.5)
+    a2 = pd.DataFrame(trm.scheme_within(df2, conds, {"rpe>=5": 5.0}, 3, trm.Log()))
+    assert set(a2["session_id"]) == {"SES003"}
+
+
+def plan_pred(scheme, cond, model, error, train_set="rpe>=5") -> pd.DataFrame:
+    """predictions.csv と同じ形の表（4 日 × 2 セット、誤差はどのセットも error）"""
+    p = boot_pred({f"SES{d:03d}": [error, error] for d in range(2, 6)}, cond)
+    return p.assign(scheme=scheme, model=model, train_set=train_set)
+
+
+def test_plan_table_uses_the_models_fixed_in_the_plan():
+    """分析計画の比べ方（§1・§5）: 主な問い V − P と副の問い（V − M・V − C・F − V・I − V）を、時系列に沿った評価（主）と
+    日を 1 つずつ外す評価（副）の順に出す。モデルは計画で決めたもの（C は線形回帰、F はリッジ。もっと当たる hgb・rf が
+    あっても選び直さない）。汎用の評価（B）と主結果でない学習の範囲は入れない"""
+    import train_rpe_model as trm
+    methods = [("video_lrv", "linear", 0.5), ("prev_e1rm", "epley", 1.0), ("mean_rpe", "mean", 1.2),
+               ("context", "linear", 1.5), ("context", "hgb", 0.2), ("video_all", "ridge", 0.6),
+               ("video_all", "rf", 0.1), ("imu_lrv", "linear", 0.4)]
+    pred = pd.concat([plan_pred(sch, c, m, e) for sch in ("A_within", "T_timeseries") for c, m, e in methods]
+                     + [plan_pred("B_loso", "video_lrv", "linear", 0.5), plan_pred("B_loso", "mean_rpe", "mean", 1.2),
+                        plan_pred("T_timeseries", "video_lrv", "linear", 3.0, train_set="all")])
+    t = trm.plan_table(pred, "rpe>=5", "rpe>=6", 6.0, n_boot=200, seed=0)
+    assert list(t["scheme"].unique()) == ["T_timeseries", "A_within"]
+    for sch in ("T_timeseries", "A_within"):
+        r = t[t["scheme"] == sch]
+        assert list(r["comparison"]) == ["V − P", "V − M", "V − C", "F − V", "I − V"]
+        assert np.allclose(r["diff"], [-0.5, -0.7, -1.0, 0.1, -0.1])
+    vp = t[(t["scheme"] == "T_timeseries") & (t["comparison"] == "V − P")].iloc[0]
+    assert (vp["wins"], vp["losses"], vp["ties"], vp["n_units"], vp["n"]) == (4, 0, 0, 4, 8)
+    assert (vp["model"], vp["ref_condition"], vp["ref_model"]) == ("linear", "prev_e1rm", "epley")
+
+
+def test_train_scores_only_days_in_the_chosen_range(tmp_path):
+    """--score-from / --score-to（その日を含む）: 点数を付けるのは範囲の日のセットだけ（どの評価でも）。
+    学習には範囲より前の日も使う（時系列に沿った評価の 10/05 は 10/01〜10/04 で学習する）。
+    日付の書き方が違う・始まりが終わりより後ならエラー"""
+    df = synthetic_features(seed=3)
+    df = df[df["subject_id"] == "S001"]                     # 本人の 12 日（2026-10-01〜10-12）
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+
+    def run(*args):
+        return subprocess.run([sys.executable, str(SCRIPT_DIR / "train_rpe_model.py"), "--input", str(csv),
+                               "--output-dir", str(tmp_path / "models"), "--kmax", "2", *args],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = run("--score-from", "2026-10-05", "--score-to", "2026-10-08")
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    out = next((tmp_path / "models").iterdir())
+    pred = pd.read_csv(out / "predictions.csv")
+    assert set(pred["session_id"]) == {"SES005", "SES006", "SES007", "SES008"}
+    assert {"A_within", "T_timeseries"} <= set(pred["scheme"])
+    m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
+    assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-10-05", "rpe"].mean())
+    curves = pd.read_csv(out / "curves.csv")
+    d1 = curves[(curves["scheme"] == "D_personal_curve") & (curves["k"] == 1) & (curves["eval_set"] == "all")]
+    assert len(d1) > 0 and (d1["n"] == 28).all()            # 学習曲線も範囲の 4 日 × 7 セットだけで点数を付ける
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "点数を付けた日: 2026-10-05〜2026-10-08" in report
+    bad = run("--score-from", "2026/10/05")
+    assert bad.returncode != 0 and "YYYY-MM-DD" in bad.stderr
+    assert run("--score-from", "2026-10-08", "--score-to", "2026-10-05").returncode != 0
 
 
 # ---------------------------------------------------------------------------

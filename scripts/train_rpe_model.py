@@ -10,6 +10,9 @@
    B. 汎用       Leave-One-Subject-Out（他の人だけで学習し、初めて見る人を予測）
    C. 汎用＋本人 他の人 ＋ その人の最初の k セッションで学習し、残りのセッションを予測
    D. 学習曲線   その人の最初の k セッションだけで学習し、残りを予測（何試技で ±1 RPE か）
+   T. 時系列     被験者ごとに、日を 1 日ずつ、その日より前のすべての日だけで学習して当てる（後の日のデータで前の日を当てない。
+                 1 日目は前の日が無いので当てない）。分析計画（docs/分析計画.md §4）の主な評価。当て方は計画の 6 つ
+                 （PLAN_METHODS）だけで、モデルも計画で決めたもの（2026-12-01）
    ※ どの方式でも、同じセッションのセットが学習とテストにまたがることはない
    ※ C・D の曲線は、各条件を線形回帰（無ければリッジ）で描く。少ないセッションでも学習できるモデルにそろえるため
      （HGB は学習が 10 セット未満だと平均を答えるだけになる。2026-11-05 修正）。A・B の表のいちばん良いモデルとは違うことがある
@@ -17,6 +20,12 @@
  比較条件（特徴量セット。MCV = 上昇局面の平均速度）:
    mean_rpe        学習データの RPE の平均をいつも答える  … 比べる基準（これより良くなければ特徴が役に立っていない）
    context         %1RM（無ければ重量）＋ 回数           … RPE 早見表に相当
+   prev_e1rm       前回の申告から 1RM を出して当てる（学習しない。分析計画 §3 の P。2026-12-01）
+                   … 当てる日より前で RPE 6 以上のセットがあるいちばん近い日（前回）の各セットで
+                     推定 1RM = 重さ × (1 + (回数 + (10 − RPE)) ÷ 30)（Epley の式を「あと何回できたか」= 10 − RPE で直したもの）、
+                     その中央値から 予測 RPE = 10 − (30 × (推定 1RM ÷ 重さ − 1) − 回数)。5〜10 に収める。
+                     回数は実際に挙げた回数（無ければ予定の回数）。重さか回数が無いセットは当てない。
+                     A と T だけに出す（B・C・D では前回の日が決まらない）。best.pkl の候補にせず、保存もしない
    imu_velocity    IMU の1レップ目 MCV だけ（線形回帰）
    imu_lrv         IMU の最後のレップの MCV だけ（線形回帰） … VBT でよく使う最終レップの速度
    imu_vbt         IMU の速度の指標一式（1レップ目・最後・平均の MCV、速度低下）＋ 回数 … VBT / Stance 相当
@@ -47,6 +56,9 @@
    IMU が使えないセットは IMU を使う条件から、動画が使えないセットは動画を使う条件から外す
    （学習にもテストにも使わない。context の条件には残る）。基準は quality_checks.py（品質レポートと同じ）。
    外したセットと理由は report.md の「学習から外したセット」に出す。
+ 点数を付ける日（--score-from / --score-to。YYYY-MM-DD、その日を含む。2026-12-01）:
+   点数を付けるのは範囲の日のセットだけ（A・B・T・学習曲線のどれでも）。学習には範囲の外の日も使う
+   （T では、点数を付ける日より前の日だけ）。指定しなければ全部の日
 
  出力: models/<日時>/
    report.md          結果のまとめ（表・図へのリンク・データの内訳・外したセット・学習データの範囲の比較）
@@ -55,7 +67,11 @@
    predictions.csv    全予測（どのフォールドで予測したか付き）
    mae_ci.csv         主結果の各条件（いちばん良いモデル）の MAE と 95 % 信頼区間（日 / 人を単位にしたブートストラップ。
                       --n-boot 回・--seed。2026-11-28）
-   mae_diff_ci.csv    条件どうしの MAE の差（すべての組。同じセットの予測どうしで比べる）と 95 % 信頼区間
+   mae_diff_ci.csv    条件どうしの MAE の差（すべての組。同じセットの予測どうしで比べる）と 95 % 信頼区間。
+                      日ごとの勝ち負け（wins / losses / ties = その日の MAE が左の条件の方が小さい・大きい・同じ日の数）と
+                      そのセットの ±1 以内率（hit10 / ref_hit10）も（2026-12-01）
+   plan_comparisons.csv  分析計画の比べ方（主な問い V − P と副の問い。T と A。計画で決めたモデルどうし）の差・95 % 信頼区間・
+                      各 MAE・±1 以内・日ごとの勝ち負け（2026-12-01。report.md の「分析計画の比べ方」）
    fig_*.png          比較の棒グラフ、学習曲線、散布図、特徴量重要度
    <条件>__<モデル>.pkl, best.pkl   主結果の学習の範囲のセット全部で学習し直したモデル（predict_rpe.py 用。
                                     train_min_rpe = 学習に使った RPE の下限、pred_range = 予測を収める範囲、を持つ）
@@ -66,6 +82,7 @@
    python scripts\\train_rpe_model.py --input outputs\\features_all.csv --kmax 6
    python scripts\\train_rpe_model.py --train-min-rpe 5 --eval-min-rpe 6   # 既定値
    python scripts\\train_rpe_model.py --n-boot 5000 --seed 0               # 信頼区間の選び直しの回数・乱数の種（既定値）
+   python scripts\\train_rpe_model.py --score-from 2026-11-30 --score-to 2027-01-10   # 点数を付ける日（その日を含む）
 
  依存: pip install numpy pandas scikit-learn matplotlib joblib
 =============================================================================
@@ -138,11 +155,22 @@ IMU_LRV, VIDEO_LRV = "imu_last_rep_mcv_mps", "pose_last_rep_mcv_bl"
 IMU_VBT = [IMU_KEY, IMU_LRV, "imu_mean_rep_mcv_mps", "imu_velocity_loss_mcv_pct"]
 VIDEO_VBT = [VIDEO_KEY, VIDEO_LRV, "pose_mean_rep_mcv_bl", "pose_velocity_loss_pct"]
 BASELINE_COND = "mean_rpe"             # 比べる基準（特徴を使わず、学習データの RPE の平均を答える）
+PREV_COND = "prev_e1rm"                # 前回の申告から 1RM を出して当てる（学習しない。分析計画 §3 の P）
+P_MIN_RPE = 6.0                        # P が前回の日から使うセット（RPE 6 以上）
+P_RANGE = (5.0, 10.0)                  # P の予測を収める範囲
+
+# 分析計画（docs/分析計画.md。2026-11-29 確定）の当て方: 記号 → (条件, モデル)。モデルは後から選ばない（§3）
+PLAN_METHODS = {"V": ("video_lrv", "linear"), "P": (PREV_COND, "epley"), "M": (BASELINE_COND, "mean"),
+                "C": ("context", "linear"), "F": ("video_all", "ridge"), "I": ("imu_lrv", "linear")}
+PLAN_PAIRS = [("V", "P"), ("V", "M"), ("V", "C"), ("F", "V"), ("I", "V")]   # 主な問い（V − P）と副の問い 1〜4（§1）
+PLAN_SCHEMES = ["T_timeseries", "A_within"]   # 主 = 時系列に沿った評価、副 = 日を 1 つずつ外す評価（§4）
 
 # report.md の「条件の説明」に出す文（スクリプトの中の名前を説明なしで使わないため）
 COND_DESC = {
     "mean_rpe":       "比べる基準。学習データの RPE の平均をいつも答える（特徴は使わない）",
     "context":        "%1RM（無ければ重量）と回数だけ（RPE 早見表に相当）",
+    PREV_COND:        "前回の申告から 1RM を出して当てる（学習しない。当てる日より前で RPE 6 以上のセットがある"
+                      "いちばん近い日の推定 1RM から。日を 1 つずつ外す評価と時系列に沿った評価だけ）",
     "imu_velocity":   "IMU の 1 回目のレップの速度（MCV）だけ",
     "imu_lrv":        "IMU の最後のレップの速度だけ（VBT でよく使う最終レップの速度）",
     "imu_vbt":        "IMU の速度の指標一式（1 回目・最後・平均の速度、速度低下）＋ 回数",
@@ -163,6 +191,9 @@ def build_conditions(df: pd.DataFrame, with_context: bool) -> dict:
     conds = {
         BASELINE_COND:    {"cols": [], "key": [], "models": ["mean"], "needs": [], "baseline": True},
         "context":        {"cols": context, "key": context, "models": ["linear", "hgb"], "needs": []},
+        # P は学習しない（no_training）: 前回の日が決まらない汎用の評価（B）・学習曲線（C・D）には出さず、保存もしない。
+        # IMU・動画を使わないので、品質の基準で外れたセットも使う（needs なし）
+        PREV_COND:        {"cols": [], "key": ["weight_kg"], "models": ["epley"], "needs": [], "no_training": True},
         "imu_velocity":   {"cols": [IMU_KEY], "key": [IMU_KEY], "models": ["linear"], "needs": ["imu"]},
         "imu_lrv":        {"cols": [IMU_LRV], "key": [IMU_KEY], "models": ["linear"], "needs": ["imu"]},
         "imu_vbt":        {"cols": IMU_VBT + ["reps_completed"], "key": [IMU_KEY], "models": ["ridge"],
@@ -217,9 +248,39 @@ def metrics(y, p) -> dict:
             "hit05": float(np.mean(np.abs(e) <= 0.5)), "hit10": float(np.mean(np.abs(e) <= 1.0))}
 
 
+def e1rm_reps(d: pd.DataFrame) -> pd.Series:
+    """P が使う回数: 実際に挙げた回数（無ければ予定の回数）"""
+    reps = d["reps_completed"] if "reps_completed" in d else pd.Series(np.nan, index=d.index)
+    if "reps_planned" in d:
+        reps = reps.fillna(d["reps_planned"])
+    return reps.astype(float)
+
+
+def predict_prev_e1rm(train: pd.DataFrame, test: pd.DataFrame):
+    """P: 前回の申告から 1RM を出して当てる（学習しない。分析計画 §3。2026-12-01）。test は 1 日分。
+    1. test の日より前の日のうち、RPE 6 以上で重さ・回数のあるセットがあるいちばん近い日（前回）を train から選ぶ
+    2. 前回のそのセットごとに 推定 1RM = 重さ × (1 + (回数 + (10 − RPE)) ÷ 30) を出し、中央値を test の日の推定 1RM にする
+    3. test の各セットで 予測 RPE = 10 − (30 × (推定 1RM ÷ 重さ − 1) − 回数) を出し、5〜10 に収める
+    重さか回数が無いセットは NaN（当てない）。前回が無ければ None。当てる日の申告は使わない"""
+    day = test["date"].min()
+    w, n, r = train["weight_kg"].astype(float), e1rm_reps(train), train["rpe"].astype(float)
+    ok = (train["date"] < day) & (r >= P_MIN_RPE) & w.notna() & n.notna()
+    if not ok.any():
+        return None
+    prev = ok & (train["date"] == train.loc[ok, "date"].max())
+    e1rm = float(np.median(w[prev] * (1 + (n[prev] + (10 - r[prev])) / 30)))
+    tw, tn = test["weight_kg"].astype(float), e1rm_reps(test)
+    return np.clip((10 - (30 * (e1rm / tw - 1) - tn)).to_numpy(float), *P_RANGE)   # NaN は NaN のまま
+
+
 def fit_predict(model_name, cols, train, test, clip_lo=RPE_FLOOR):
     """列が学習データで全部欠損なら落としてから学習する。予測は [clip_lo, 10] に収める。
-    model_name == "mean"（比べる基準）は列を使わない（学習データの RPE の平均を答える）"""
+    model_name == "mean"（比べる基準）は列を使わない（学習データの RPE の平均を答える）。
+    model_name == "epley"（P）は学習しない。train から前回の日を選んで当て、予測は 5〜10（分析計画 §3。clip_lo は使わない）。
+    重さか回数が無いセットの予測は NaN"""
+    if model_name == "epley":
+        pred = predict_prev_e1rm(train, test)
+        return (None if pred is None else (pred, None)), []
     use = [c for c in cols if c in train and train[c].notna().any()]
     if len(train) < 3 or (not use and model_name != "mean"):
         return None, use
@@ -282,6 +343,25 @@ def sessions_in_order(d: pd.DataFrame) -> list:
     return s["session_id"].tolist()
 
 
+def mark_scored(df: pd.DataFrame, score_from=None, score_to=None) -> pd.DataFrame:
+    """点数を付けるセットの印（列 scored）: 日付が score_from 以降・score_to まで（どちらもその日を含む。
+    None なら端を決めない）。学習には範囲の外の日も使う（2026-12-01）"""
+    s = pd.Series(True, index=df.index)
+    if score_from or score_to:
+        s &= df["date"].fillna("").astype(str) != ""
+    if score_from:
+        s &= df["date"] >= score_from
+    if score_to:
+        s &= df["date"] <= score_to
+    df["scored"] = s
+    return df
+
+
+def scored_only(te: pd.DataFrame) -> pd.DataFrame:
+    """点数を付けるセットだけ（列 scored が無ければ全部）"""
+    return te[te["scored"]] if "scored" in te else te
+
+
 # ---------------------------------------------------------------------------
 # 評価方式
 # ---------------------------------------------------------------------------
@@ -298,14 +378,48 @@ def scheme_within(df, conds, train_sets, min_sessions, log):
             for tname, tmin in train_sets.items():
                 for mname in cond["models"]:
                     for s in sess:
-                        tr, te = restrict(d[d["session_id"] != s], tmin), d[d["session_id"] == s]
+                        te = scored_only(d[d["session_id"] == s])     # 点数を付ける日だけ（--score-from / --score-to）
+                        if te.empty:
+                            continue
+                        tr = restrict(d[d["session_id"] != s], tmin)
                         res, _ = fit_predict(mname, cond["cols"], tr, te, clip_low(tmin))
                         if res is None:
                             continue
                         rows += [dict(scheme="A_within", condition=cname, model=mname, train_set=tname,
                                       subject_id=sid, session_id=s, set_no=r.set_no, fold=f"{sid}/{s}",
                                       rpe=r.rpe, pred=p)
-                                 for r, p in zip(te.itertuples(), res[0])]
+                                 for r, p in zip(te.itertuples(), res[0]) if not np.isnan(p)]   # NaN = P が当てないセット
+    return rows
+
+
+def scheme_timeseries(df, conds, train_sets, log):
+    """T. 時系列に沿った評価（分析計画 §4 の主。2026-12-01）: 被験者ごとに、日を 1 日ずつ、その日より前のすべての日だけで
+    学習して当てる（学習データの範囲ごと）。後の日のデータで前の日を当てることがない。1 日目は前の日が無いので当てない。
+    当て方は分析計画の 6 つ（PLAN_METHODS）だけで、モデルも計画で決めたもの"""
+    rows = []
+    for cname, mname in PLAN_METHODS.values():
+        if cname not in conds:
+            continue
+        cond = conds[cname]
+        for sid, d in eligible(df, cond).groupby("subject_id"):
+            sess = sessions_in_order(d)
+            if len(sess) < 2:
+                log.add(f"T 時系列に沿った評価 / {sid}: 日が 1 日だけ（前の日が無い）のため当てない")
+                continue
+            day = d.groupby("session_id")["date"].first()
+            for tname, tmin in train_sets.items():
+                for s in sess:
+                    te = scored_only(d[d["session_id"] == s])
+                    tr = restrict(d[d["date"] < day[s]], tmin)       # その日より前の日だけ
+                    if te.empty or tr.empty:
+                        continue
+                    res, _ = fit_predict(mname, cond["cols"], tr, te, clip_low(tmin))
+                    if res is None:
+                        continue
+                    rows += [dict(scheme="T_timeseries", condition=cname, model=mname, train_set=tname,
+                                  subject_id=sid, session_id=s, set_no=r.set_no, fold=f"{sid}/{s}",
+                                  rpe=r.rpe, pred=p)
+                             for r, p in zip(te.itertuples(), res[0]) if not np.isnan(p)]
     return rows
 
 
@@ -313,6 +427,8 @@ def scheme_loso(df, conds, train_sets, min_subjects, log):
     """B. 汎用: Leave-One-Subject-Out（学習データの範囲ごと）"""
     rows = []
     for cname, cond in conds.items():
+        if cond.get("no_training"):          # P は人ごとの前回の日から当てるので、汎用の評価には出さない
+            continue
         d = eligible(df, cond)
         subs = sorted(d["subject_id"].unique())
         if len(subs) < min_subjects:
@@ -321,7 +437,10 @@ def scheme_loso(df, conds, train_sets, min_subjects, log):
         for tname, tmin in train_sets.items():
             for mname in cond["models"]:
                 for sid in subs:
-                    tr, te = restrict(d[d["subject_id"] != sid], tmin), d[d["subject_id"] == sid]
+                    te = scored_only(d[d["subject_id"] == sid])
+                    if te.empty:
+                        continue
+                    tr = restrict(d[d["subject_id"] != sid], tmin)
                     res, _ = fit_predict(mname, cond["cols"], tr, te, clip_low(tmin))
                     if res is None:
                         continue
@@ -347,6 +466,8 @@ def scheme_curves(df, conds, train_sets, eval_sets, kmax, log):
     """C. 汎用＋本人 k セッション / D. 本人だけの学習曲線（各条件の代表モデル curve_model で、学習・評価の範囲ごと）"""
     rows = []
     for cname, cond in conds.items():
+        if cond.get("no_training"):          # 学習しない P に学習曲線は無い
+            continue
         mname = curve_model(cond["models"])
         d = eligible(df, cond)
         subs = sorted(d["subject_id"].unique())
@@ -355,7 +476,9 @@ def scheme_curves(df, conds, train_sets, eval_sets, kmax, log):
             sess = sessions_in_order(me)
             for k in range(0, min(len(sess) - 1, kmax) + 1):
                 train_me = me[me["session_id"].isin(sess[:k])]
-                te = me[me["session_id"].isin(sess[k:])]
+                te = scored_only(me[me["session_id"].isin(sess[k:])])   # 点数を付ける日だけ
+                if te.empty:
+                    continue
                 for tname, tmin in train_sets.items():
                     tr_me = restrict(train_me, tmin)
                     base = dict(condition=cname, model=mname, train_set=tname, subject_id=sid, k=k,
@@ -406,7 +529,8 @@ def summarize(pred: pd.DataFrame, eval_sets: dict) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 PAIR_KEY = ["subject_id", "session_id", "set_no"]   # 条件どうしの差は、同じセットの予測どうしで比べる
 CI_REFS = [BASELINE_COND, "context", "video_lrv"]   # report.md の表で差を出す相手（mae_diff_ci.csv はすべての組）
-UNIT_NAME = {"A_within": "日", "B_loso": "人"}       # 選び直す単位（= フォールド）
+UNIT_NAME = {"A_within": "日", "B_loso": "人", "T_timeseries": "日"}   # 選び直す単位（= フォールド）
+TIE_TOL = 1e-9   # 日ごとの MAE の差がこれ以下なら引き分け（計算の丸めの違いを勝ち負けにしない）
 
 
 def boot_weights(n_units: int, n_boot: int, seed: int) -> np.ndarray:
@@ -438,7 +562,9 @@ def mae_ci(p: pd.DataFrame, n_boot: int = 5000, seed: int = 0) -> dict:
 def mae_diff_ci(px: pd.DataFrame, pr: pd.DataFrame, n_boot: int = 5000, seed: int = 0) -> dict:
     """MAE の差（px の条件 − pr の条件）と 95 % 信頼区間。マイナスなら px の条件の方が当たる。
     両方で予測したセットだけを、同じセットの予測どうしで比べ、選び直しも両方に同じものを当てる（フォールドを単位に）。
-    mae・ref_mae はそのセットだけで計算した MAE（片方にしか無いセットがあると results.csv の MAE と少し違う）"""
+    mae・ref_mae はそのセットだけで計算した MAE（片方にしか無いセットがあると results.csv の MAE と少し違う）。
+    wins / losses / ties: フォールド（日）ごとの MAE が px の方が小さい・大きい・同じフォールドの数（日ごとの勝ち負け。
+    分析計画 §5。2026-12-01）。hit10 / ref_hit10: そのセットの ±1 以内の割合"""
     m = px[PAIR_KEY + ["fold", "rpe", "pred"]].merge(pr[PAIR_KEY + ["pred"]], on=PAIR_KEY, suffixes=("", "_ref"))
     m["ae"], m["ae_ref"] = (m["pred"] - m["rpe"]).abs(), (m["pred_ref"] - m["rpe"]).abs()
     g = m.groupby("fold").agg(s=("ae", "sum"), sr=("ae_ref", "sum"), c=("ae", "size"))
@@ -446,8 +572,12 @@ def mae_diff_ci(px: pd.DataFrame, pr: pd.DataFrame, n_boot: int = 5000, seed: in
     n = c.sum()
     mae, ref = (float(s.sum() / n), float(sr.sum() / n)) if n else (np.nan, np.nan)
     lo, hi = boot_interval(s - sr, c, n_boot, seed)
+    day_diff = (s - sr) / c                              # フォールドごとの MAE の差
+    wins, losses = int((day_diff < -TIE_TOL).sum()), int((day_diff > TIE_TOL).sum())
     return {"n": int(n), "n_units": int(len(g)), "mae": mae, "ref_mae": ref, "diff": mae - ref,
-            "ci_low": lo, "ci_high": hi}
+            "ci_low": lo, "ci_high": hi, "wins": wins, "losses": losses, "ties": int(len(g)) - wins - losses,
+            "hit10": float((m["ae"] <= 1.0).mean()) if n else np.nan,
+            "ref_hit10": float((m["ae_ref"] <= 1.0).mean()) if n else np.nan}
 
 
 def ci_tables(pred: pd.DataFrame, res_main: pd.DataFrame, train_set: str, eval_set: str, eval_min,
@@ -470,6 +600,34 @@ def ci_tables(pred: pd.DataFrame, res_main: pd.DataFrame, train_set: str, eval_s
                     diff_rows.append(dict(base, condition=cond, model=model, ref_condition=ref, ref_model=ref_model,
                                           **mae_diff_ci(p, rp, n_boot, seed)))
     return pd.DataFrame(ci_rows), pd.DataFrame(diff_rows)
+
+
+def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_boot: int = 5000,
+               seed: int = 0) -> pd.DataFrame:
+    """分析計画の比べ方（§1・§5。2026-12-01）: 時系列に沿った評価（主）・日を 1 つずつ外す評価（副）の順に、
+    主な問い V − P と副の問い（V − M・V − C・F − V・I − V）の差・95 % 信頼区間・各 MAE・±1 以内・日ごとの勝ち負け。
+    モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。学習の範囲は train_set、点数は eval_min 以上の RPE"""
+    rows = []
+    for sch in PLAN_SCHEMES:
+        p = pred[(pred["scheme"] == sch) & (pred["train_set"] == train_set)]
+        if eval_min is not None:
+            p = p[p["rpe"] >= eval_min]
+        of = {k: p[(p["condition"] == c) & (p["model"] == m)] for k, (c, m) in PLAN_METHODS.items()}
+        for a, b in PLAN_PAIRS:
+            if of[a].empty or of[b].empty:
+                continue
+            rows.append(dict(scheme=sch, train_set=train_set, eval_set=eval_set, comparison=f"{a} − {b}",
+                             condition=PLAN_METHODS[a][0], model=PLAN_METHODS[a][1],
+                             ref_condition=PLAN_METHODS[b][0], ref_model=PLAN_METHODS[b][1],
+                             **mae_diff_ci(of[a], of[b], n_boot, seed)))
+    return pd.DataFrame(rows)
+
+
+def ci_vs_zero(lo, hi) -> str:
+    """区間と 0 の関係（丸める前の区間の端で見る。分析計画 §5）"""
+    if pd.isna(lo) or pd.isna(hi):
+        return "—"
+    return "すべて 0 より下" if hi < 0 else ("すべて 0 より上" if lo > 0 else "0 をまたぐ")
 
 
 def importance_on_folds(df, cond, scheme, min_sessions, train_min=None):
@@ -652,6 +810,14 @@ def fmt_ci(v, lo, hi, signed=False) -> str:
     return f"{f.format(v)}（{f.format(lo)}〜{f.format(hi)}）"
 
 
+def date_arg(s: str) -> str:
+    """引数の日付（YYYY-MM-DD。features_all.csv の date 列と同じ書き方にそろえる）"""
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"日付は YYYY-MM-DD で書いてください（例: 2026-11-30）: {s}")
+
+
 def md_table(df: pd.DataFrame) -> str:
     cols = list(df.columns)
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
@@ -674,7 +840,13 @@ def main():
                     help="主結果の評価範囲: この RPE 以上のセット（既定 6）")
     ap.add_argument("--n-boot", type=int, default=5000, help="MAE の 95 %% 信頼区間の選び直しの回数（既定 5000）")
     ap.add_argument("--seed", type=int, default=0, help="〃 の乱数の種（既定 0。同じ種なら同じ区間）")
+    ap.add_argument("--score-from", type=date_arg, default=None,
+                    help="点数を付ける日の始まり（YYYY-MM-DD、その日を含む。学習には前の日も使う）")
+    ap.add_argument("--score-to", type=date_arg, default=None,
+                    help="点数を付ける日の終わり（YYYY-MM-DD、その日を含む）")
     args = ap.parse_args()
+    if args.score_from and args.score_to and args.score_from > args.score_to:
+        sys.exit(f"[ERROR] --score-from（{args.score_from}）が --score-to（{args.score_to}）より後です")
 
     df = pd.read_csv(args.input)
     df = df.dropna(subset=["rpe"]).copy()
@@ -696,6 +868,15 @@ def main():
                 if r[f"excl_{part}"]:
                     print(f"  {r['subject_id']}/{r['session_id']} set{int(r['set_no']):02d}"
                           f"（RPE {r['rpe']:g}）{name}: {r[f'excl_{part}']}")
+    # 点数を付ける日（--score-from / --score-to）。学習には範囲の外の日も使う
+    df = mark_scored(df, args.score_from, args.score_to)
+    score_note = ""
+    if args.score_from or args.score_to:
+        sc = df[df["scored"]]
+        score_note = (f"点数を付けた日: {args.score_from or '最初'}〜{args.score_to or '最後'}（その日を含む。"
+                      f"{sc.groupby(['subject_id', 'session_id']).ngroups} 日・{len(sc)} セット）。"
+                      "学習には範囲の外の日も使う（時系列に沿った評価では、その日より前の日だけ）。")
+        print(f"[点数] {score_note}")
 
     out_dir = Path(args.output_dir) / datetime.now().strftime("%Y%m%d_%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -732,7 +913,8 @@ def main():
     print("[DATA]\n" + inv.to_string(index=False))
 
     pred = pd.DataFrame(scheme_within(df, conds, train_sets, args.min_sessions, log)
-                        + scheme_loso(df, conds, train_sets, args.min_subjects, log))
+                        + scheme_loso(df, conds, train_sets, args.min_subjects, log)
+                        + scheme_timeseries(df, conds, train_sets, log))
     curves = pd.DataFrame(scheme_curves(df, conds, train_sets, eval_sets, args.kmax, log))
 
     res = summarize(pred, eval_sets) if not pred.empty else pd.DataFrame()
@@ -749,12 +931,16 @@ def main():
         return t[(t["train_set"] == main_train) & (t["eval_set"] == main_eval)]
     res_main, curves_main = main_view(res), main_view(curves)
     # MAE と差の 95 % 信頼区間（フォールド = 日 / 人を単位にしたブートストラップ。2026-11-28）
-    ci_tab = diff_tab = pd.DataFrame()
+    ci_tab = diff_tab = plan_tab = pd.DataFrame()
     if not res_main.empty:
         ci_tab, diff_tab = ci_tables(pred, res_main, main_train, main_eval, eval_sets[main_eval],
                                      args.n_boot, args.seed)
         ci_tab.to_csv(out_dir / "mae_ci.csv", index=False, encoding="utf-8-sig")
         diff_tab.to_csv(out_dir / "mae_diff_ci.csv", index=False, encoding="utf-8-sig")
+        # 分析計画の比べ方（計画で決めたモデルどうし。日ごとの勝ち負けつき。2026-12-01）
+        plan_tab = plan_table(pred, main_train, main_eval, eval_sets[main_eval], args.n_boot, args.seed)
+        if not plan_tab.empty:
+            plan_tab.to_csv(out_dir / "plan_comparisons.csv", index=False, encoding="utf-8-sig")
     # 図の題と表の見出しに、学習と評価の範囲を書く（学習の範囲が違う図・表を取り違えないため。2026-11-17。
     # それまでは評価の範囲だけだった）。幅の狭い図（棒グラフ・散布図）は題が長くなるので改行する
     eval_note = f"（学習: {label_train(main_train)}／評価: {label_eval(main_eval)}）"
@@ -763,7 +949,8 @@ def main():
     # 図
     figs = {}
     titles = {"A_within": "A. 本人専用（被験者内 Leave-One-Session-Out）",
-              "B_loso": "B. 汎用（Leave-One-Subject-Out）"}
+              "B_loso": "B. 汎用（Leave-One-Subject-Out）",
+              "T_timeseries": "T. 時系列に沿った評価（その日より前の日だけで学習して当てる）"}
     for sch, t in titles.items():
         if not res_main.empty and (f := fig_compare(res_main, sch, out_dir / f"fig_compare_{sch}.png",
                                                     t + fig_note)):
@@ -777,7 +964,9 @@ def main():
             figs["C"] = f
     primary = "B_loso" if (not res_main.empty and (res_main["scheme"] == "B_loso").any()) else "A_within"
     best_row = None
-    cand = (res_main[(res_main["scheme"] == primary) & (res_main["condition"] != BASELINE_COND)]
+    no_fit = [c for c, v in conds.items() if v.get("no_training")]   # 学習しない P は保存できないので候補にしない
+    cand = (res_main[(res_main["scheme"] == primary) & (res_main["condition"] != BASELINE_COND)
+                     & ~res_main["condition"].isin(no_fit)]
             if not res_main.empty else res_main)                 # 比べる基準は最良モデルの候補にしない
     if not cand.empty:
         best_row = cand.sort_values("mae").iloc[0]
@@ -805,7 +994,7 @@ def main():
     # train_min_rpe = 学習に使った RPE の下限（None = 全 RPE）、pred_range = 予測を収める範囲（評価のときと同じ）
     saved = []
     for cname, cond in conds.items():
-        if cond.get("baseline"):          # 比べる基準は予測に使わないので保存しない
+        if cond.get("baseline") or cond.get("no_training"):   # 比べる基準・学習しない P は保存しない
             continue
         d = restrict(eligible(df, cond), main_tmin)
         for mname in cond["models"]:
@@ -826,8 +1015,10 @@ def main():
     lines = [f"# RPE 推定 評価レポート（{datetime.now():%Y-%m-%d %H:%M}）", "",
              f"入力: `{Path(args.input).name}`　試技 {len(df)}　被験者 {df['subject_id'].nunique()} 人", "",
              f"主結果は「学習: {label_train(main_train)}／評価: {label_eval(main_eval)}」。"
-             f"学習データの範囲の比較は後半の表。", "",
-             "## データの内訳", "",
+             f"学習データの範囲の比較は後半の表。", ""]
+    if score_note:
+        lines += [score_note, ""]
+    lines += ["## データの内訳", "",
              "imu / video は学習に使えるセット数、*_excluded はデータの欠けなどで外したセット数。", "",
              md_table(inv), ""]
     if len(excluded):
@@ -853,6 +1044,32 @@ def main():
                                                              "mae", "rmse", "hit05", "hit10"]]), ""]
             if sch in figs:
                 lines += [f"![]({figs[sch]})", ""]
+    # 分析計画の比べ方（docs/分析計画.md §1・§5。計画で決めたモデルどうし。2026-12-01）
+    if not plan_tab.empty:
+        lines += [f"## 分析計画の比べ方（`docs/分析計画.md` §1・§5）{eval_note}", "",
+                  "当て方: V = 動画の最後のレップの速度（線形回帰）、P = 前回の申告から 1RM を出して当てる（学習しない）、"
+                  "M = 平均を答えるだけ、C = %1RM と回数（線形回帰）、F = 動画の特徴すべて（リッジ）、"
+                  "I = IMU の最後のレップの速度（線形回帰）。モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。", "",
+                  "差は「左 − 右」の MAE（マイナスなら左の方が当たる）。両方で予測したセットだけを、同じセットの予測どうしで比べる。"
+                  f"区間は日を単位にしたブートストラップ（{args.n_boot} 回、乱数の種 {args.seed}）。"
+                  "「区間と 0」は丸める前の区間の端で見た（値は `plan_comparisons.csv`）。"
+                  "日ごとの勝ち負けは、その日の MAE が左の方が小さい日・大きい日・同じ日の数。", ""]
+        for sch in PLAN_SCHEMES:
+            r = plan_tab[plan_tab["scheme"] == sch]
+            if r.empty:
+                continue
+            tab = pd.DataFrame({
+                "比べ方": [c + ("（主な問い）" if c == "V − P" else "") for c in r["comparison"]],
+                "セット": r["n"].to_numpy(), "日": r["n_units"].to_numpy(),
+                "差（95 % 信頼区間）": [fmt_ci(*v, signed=True) for v in zip(r["diff"], r["ci_low"], r["ci_high"])],
+                "区間と 0": [ci_vs_zero(lo, hi) for lo, hi in zip(r["ci_low"], r["ci_high"])],
+                "MAE（左 / 右）": [f"{x:.2f} / {y:.2f}" for x, y in zip(r["mae"], r["ref_mae"])],
+                "±1 以内（左 / 右）": [f"{round(x * n)}/{n} / {round(y * n)}/{n}"
+                                     for x, y, n in zip(r["hit10"], r["ref_hit10"], r["n"])],
+                "日ごとの勝ち負け（左が小さい・大きい・同じ）": [f"{win}・{lose}・{tie}" for win, lose, tie
+                                                      in zip(r["wins"], r["losses"], r["ties"])]})
+            role = "主" if sch == PLAN_SCHEMES[0] else "副"
+            lines += [f"### {titles[sch]}（{role}）", "", md_table(tab), ""]
     # MAE と差の 95 % 信頼区間（2026-11-28）
     if not ci_tab.empty:
         lines += [f"## MAE の 95 % 信頼区間（ブートストラップ）{eval_note}", "",
@@ -914,6 +1131,10 @@ def main():
               "- IMU の条件は IMU が使える試技（本人）だけ、動画の条件は動画が使える試技だけで評価しているので、"
               "条件ごとに n が違う。",
               "- 同じセッションのセットが学習とテストにまたがることはない。",
+              "- T（時系列に沿った評価）は、その日より前の日だけで学習する（後の日のデータで前の日を当てない）。1 日目は当てない。"
+              "当て方は分析計画の 6 つだけ。",
+              f"- `{PREV_COND}`（P）は学習しない。日を 1 つずつ外す評価（A）でも当てる日より前の日の申告だけを使うので、"
+              "予測は T と同じ。汎用の評価（B）・学習曲線（C・D）には出さない。",
               f"- RPE {args.eval_min_rpe:g} 未満は申告がぶれやすい（限界から遠いほど RIR の見積もりがずれる）ので、"
               "主結果の評価から外している。",
               f"- 「RPE {args.train_min_rpe:g} 以上だけで学習」したモデルは {args.train_min_rpe:g} 未満を予測しない"
@@ -934,6 +1155,8 @@ def main():
         print(res_main[["scheme", "condition", "model", "n", "mae", "hit10"]].to_string(index=False))
     if len(train_sets) > 1:
         print("  学習データの範囲の比較は report.md の後半の表")
+    if not plan_tab.empty:
+        print(f"  分析計画の比べ方: report.md の節と {out_dir / 'plan_comparisons.csv'}")
     for m in log:
         print(f"  [SKIP] {m}")
     print(f"  レポート: {out_dir / 'report.md'}")
