@@ -57,8 +57,10 @@
    （学習にもテストにも使わない。context の条件には残る）。基準は quality_checks.py（品質レポートと同じ）。
    外したセットと理由は report.md の「学習から外したセット」に出す。
  点数を付ける日（--score-from / --score-to。YYYY-MM-DD、その日を含む。2026-12-01）:
-   点数を付けるのは範囲の日のセットだけ（A・B・T・学習曲線のどれでも）。学習には範囲の外の日も使う
-   （T では、点数を付ける日より前の日だけ）。指定しなければ全部の日
+   点数を付けるのは範囲の日のセットだけ（A・B・T・学習曲線のどれでも）。学習には範囲より前の日も使う
+   （T では、点数を付ける日より前の日だけ）。--score-to より後に測った日は読み込んだところで外し、
+   どの評価の学習にも、保存するモデルにも使わない（いつ回しても、締めの日までのデータで同じ数字が出るように。
+   2026-12-01 ユーザー「後の日を外す」）。指定しなければ全部の日
 
  出力: models/<日時>/
    report.md          結果のまとめ（表・図へのリンク・データの内訳・外したセット・学習データの範囲の比較）
@@ -345,7 +347,8 @@ def sessions_in_order(d: pd.DataFrame) -> list:
 
 def mark_scored(df: pd.DataFrame, score_from=None, score_to=None) -> pd.DataFrame:
     """点数を付けるセットの印（列 scored）: 日付が score_from 以降・score_to まで（どちらもその日を含む。
-    None なら端を決めない）。学習には範囲の外の日も使う（2026-12-01）"""
+    None なら端を決めない）。印を付けるだけで、学習に使う日は変えない（--score-to より後に測った日は、
+    main が読み込んだところで外す。2026-12-01）"""
     s = pd.Series(True, index=df.index)
     if score_from or score_to:
         s &= df["date"].fillna("").astype(str) != ""
@@ -843,7 +846,7 @@ def main():
     ap.add_argument("--score-from", type=date_arg, default=None,
                     help="点数を付ける日の始まり（YYYY-MM-DD、その日を含む。学習には前の日も使う）")
     ap.add_argument("--score-to", type=date_arg, default=None,
-                    help="点数を付ける日の終わり（YYYY-MM-DD、その日を含む）")
+                    help="点数を付ける日の終わり（YYYY-MM-DD、その日を含む。この日より後に測った日はどの評価にも使わない）")
     args = ap.parse_args()
     if args.score_from and args.score_to and args.score_from > args.score_to:
         sys.exit(f"[ERROR] --score-from（{args.score_from}）が --score-to（{args.score_to}）より後です")
@@ -854,6 +857,15 @@ def main():
     if "date" not in df:
         df["date"] = ""
     df["date"] = df["date"].fillna("").astype(str)
+    # 締めの日（--score-to）より後に測った日は、どの評価にも使わない（学習にも、保存するモデルにも。
+    # いつ回しても、締めの日までのデータで同じ数字が出るように。2026-12-01 ユーザー「後の日を外す」）
+    cut_note = ""
+    if args.score_to:
+        late = df["date"] > args.score_to
+        if late.any():
+            cut_note = (f"{args.score_to} より後に測った {df[late].groupby(['subject_id', 'session_id']).ngroups} 日・"
+                        f"{int(late.sum())} セットは使わない（学習にも）。")
+        df = df[~late].copy()
     if len(df) < 5:
         sys.exit(f"[ERROR] RPE のある試技が {len(df)} 件しかありません（最低 5 件）")
 
@@ -868,14 +880,14 @@ def main():
                 if r[f"excl_{part}"]:
                     print(f"  {r['subject_id']}/{r['session_id']} set{int(r['set_no']):02d}"
                           f"（RPE {r['rpe']:g}）{name}: {r[f'excl_{part}']}")
-    # 点数を付ける日（--score-from / --score-to）。学習には範囲の外の日も使う
+    # 点数を付ける日（--score-from / --score-to）。学習には範囲より前の日も使う
     df = mark_scored(df, args.score_from, args.score_to)
     score_note = ""
     if args.score_from or args.score_to:
         sc = df[df["scored"]]
         score_note = (f"点数を付けた日: {args.score_from or '最初'}〜{args.score_to or '最後'}（その日を含む。"
                       f"{sc.groupby(['subject_id', 'session_id']).ngroups} 日・{len(sc)} セット）。"
-                      "学習には範囲の外の日も使う（時系列に沿った評価では、その日より前の日だけ）。")
+                      "学習には範囲より前の日も使う（時系列に沿った評価では、その日より前の日だけ）。" + cut_note)
         print(f"[点数] {score_note}")
 
     out_dir = Path(args.output_dir) / datetime.now().strftime("%Y%m%d_%H%M%S")

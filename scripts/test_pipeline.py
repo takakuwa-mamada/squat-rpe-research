@@ -1038,6 +1038,8 @@ def test_plan_table_uses_the_models_fixed_in_the_plan():
 def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     """--score-from / --score-to（その日を含む）: 点数を付けるのは範囲の日のセットだけ（どの評価でも）。
     学習には範囲より前の日も使う（時系列に沿った評価の 10/05 は 10/01〜10/04 で学習する）。
+    --score-to より後に測った日は、どの評価の学習にも、保存するモデルにも使わない（2026-12-01 ユーザー「後の日を外す」。
+    日を 1 つずつ外す評価の 10/05 は、10/09〜10/12 を使わず 10/01〜10/08 のほかの日で学習する）。
     日付の書き方が違う・始まりが終わりより後ならエラー"""
     df = synthetic_features(seed=3)
     df = df[df["subject_id"] == "S001"]                     # 本人の 12 日（2026-10-01〜10-12）
@@ -1056,11 +1058,17 @@ def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     assert {"A_within", "T_timeseries"} <= set(pred["scheme"])
     m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
     assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-10-05", "rpe"].mean())
+    a5 = pred[(pred["scheme"] == "A_within") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
+    other = df[(df["date"] <= "2026-10-08") & (df["session_id"] != "SES005")]          # 10/09〜10/12 は入れない
+    assert len(a5) == 7 and np.allclose(a5["pred"], other["rpe"].mean())
+    import joblib
+    assert joblib.load(out / "video_vbt__ridge.pkl")["n_train"] == 8 * 7                  # 保存するモデルも 10/08 まで
     curves = pd.read_csv(out / "curves.csv")
     d1 = curves[(curves["scheme"] == "D_personal_curve") & (curves["k"] == 1) & (curves["eval_set"] == "all")]
     assert len(d1) > 0 and (d1["n"] == 28).all()            # 学習曲線も範囲の 4 日 × 7 セットだけで点数を付ける
     report = (out / "report.md").read_text(encoding="utf-8")
     assert "点数を付けた日: 2026-10-05〜2026-10-08" in report
+    assert "2026-10-08 より後に測った 4 日・28 セットは使わない" in report
     bad = run("--score-from", "2026/10/05")
     assert bad.returncode != 0 and "YYYY-MM-DD" in bad.stderr
     assert run("--score-from", "2026-10-08", "--score-to", "2026-10-05").returncode != 0
