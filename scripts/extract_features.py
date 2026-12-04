@@ -550,7 +550,8 @@ def imu_rep_velocity(imu_df: pd.DataFrame, expected_reps=None, rep_windows=None)
     速度ではなく位置で探すので、上がる途中で速度が 0 を下回っても、そこを底と取り違えない。
     上昇の続きを探す範囲の終わり（limits。rise_end に渡す。2026-11-16）は、ロックアウト。動画のレップ区間があれば、
     その終わりの RISE_POST_S 秒後とロックアウトの早い方（ロックアウトまでだと、立ち上がりきった後の揺れが入る）。
-    戻り値: {"t", "fs", "dt", "a", "v", "g_ref", "peaks", "bottoms", "limits", "rep_source", "n_still"（静止区間の数）}
+    戻り値: {"t", "fs", "dt", "a", "v", "g_ref", "peaks", "bottoms", "limits", "rep_source", "n_still"（静止区間の数）,
+            "starts"（各レップの下降の始まり。IMU だけで区切ったレップの区間に使う。compare_video_imu。2026-12-04）}
     """
     imu_df = imu_on_device_clock(imu_df)
     t = imu_df["timestamp_ms"].to_numpy() / 1000.0   # [s]
@@ -568,7 +569,7 @@ def imu_rep_velocity(imu_df: pd.DataFrame, expected_reps=None, rep_windows=None)
         rep_tes = rep_ends = [None] * len(rep_idx)
         rep_source = "imu"
     v = v.copy()
-    peaks, bottoms, limits, prev_T = [], [], [], None
+    starts, peaks, bottoms, limits, prev_T = [], [], [], [], None
     for k, (ds, dmin, pk) in enumerate(rep_idx):
         before = [c for c in anchors if c <= ds]
         a0 = before[-1] if before else ds
@@ -582,10 +583,12 @@ def imu_rep_velocity(imu_df: pd.DataFrame, expected_reps=None, rep_windows=None)
         # 同じレップを2回数えない（前のレップのピーク以前に戻るものは捨てる）
         if peaks and p_new <= peaks[-1]:
             continue
+        starts.append(int(ds))
         peaks.append(p_new)
         bottoms.append(int(dmin + np.argmin(np.cumsum(v[dmin:p_new + 1]))))   # 位置がいちばん低い所
         limits.append(int(T) if rep_ends[k] is None else int(min(T, rep_ends[k])))
     return {"t": t, "fs": fs, "dt": dt_med, "a": az_dyn_lp, "v": v, "g_ref": g_ref,
+            "starts": np.array(starts, dtype=int),
             "peaks": np.array(peaks, dtype=int), "bottoms": np.array(bottoms, dtype=int),
             "limits": np.array(limits, dtype=int), "rep_source": rep_source, "n_still": len(anchors)}
 

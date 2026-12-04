@@ -24,7 +24,14 @@
  出力（outputs/）:
    rep_compare_video_imu.csv          1 行 = 1 レップ（IMU と動画の値、差）
    rep_compare_video_imu_summary.csv  指標ごとの n・平均・差（バイアス）・SD・95 % 一致限界・r・倍率、
-                                      繰り返し測定の一致限界（n_sets・sd_within・sd_between・sd_rm・loa_low_rm・loa_high_rm）
+                                      繰り返し測定の一致限界（n_sets・sd_within・sd_between・sd_rm・loa_low_rm・loa_high_rm）、
+                                      ずれの平均と倍率の 95 % 信頼区間（bias_ci_low/high・ratio_ci_low/high。セットを単位にした
+                                      ブートストラップ 5000 回・乱数の種 0。分析計画 §6・§12 の 2。2026-12-04）
+   rep_compare_video_imu_imuonly*.csv IMU だけでレップを区切ったときの比較（2026-12-04）。上の比較は動画のレップの区間を IMU にも
+                                      当てるので、区切りを共有する分だけ一致が良く出ている可能性がある。ここでは IMU の速度と
+                                      レップの区間を IMU だけで決め（取り込みで IMU だけで数えるときと同じ）、底の時刻が 0.5 秒以内の
+                                      レップどうしを組にして比べる。_summary = 指標ごとの一致（上と同じ列）、_sets = セットごとの
+                                      レップの数（動画・IMU だけ・組にできた数・申告の回数）
    rep_compare_video_imu_sets.csv     1 行 = 1 セット（MCV の倍率、セット内の差の SD、速度低下の一致）
    fig_bland_altman_video_imu.png     Bland–Altman（上昇時間・MCV・ピーク・上昇の変位・深さ）
    fig_identity_video_imu.png         IMU と動画の散布図（y = x の線つき）
@@ -35,6 +42,10 @@
  使い方:
    python scripts\\compare_video_imu.py                  # 全被験者
    python scripts\\compare_video_imu.py --subject S001
+   python scripts\\compare_video_imu.py --to 2027-01-10                                 # 中間審査の締めの日まで
+   python scripts\\compare_video_imu.py --subject S001 --from 2026-11-30 --to 2027-01-10 # 確かめに使う日だけ（分析計画 §6）
+   ※ --from / --to（その日を含む）で絞ったときは、出力の名前の後ろに人と日の範囲が付く（例: _S001_20261130-20270110）。
+     全部の日の出力を上書きしないため（2026-12-04）
 
  依存: numpy pandas scipy matplotlib（extract_features.py・quality_checks.py を使う）
 =============================================================================
@@ -45,6 +56,7 @@ import json
 import argparse
 import warnings
 from pathlib import Path
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -69,6 +81,9 @@ ASC_FRAC = 0.05      # 上昇区間のしきい値: ピークの速度のこの�
 ASC_MIN = 0.02       # 〃 の下限 [m/s]
 STAND_PRE_S = 0.3    # 深さの基準（立位）: レップの始まりの直前この秒数の位置の中央値
 WIN_POST_S = 0.8     # 上昇の終わりを探す余裕: レップの終わりのこの秒数後まで
+N_BOOT = 5000        # ずれの平均と倍率の 95 % 信頼区間: セットを単位に選び直す回数（分析計画 §6・§12 の 2。2026-12-04）
+BOOT_SEED = 0        # 〃 の乱数の種（同じ種なら同じ区間）
+MATCH_TOL_S = 0.5    # IMU だけで区切ったレップと動画のレップを、底の時刻の差がこの秒数以内なら同じレップとみなす（2026-12-04）
 PEAK_POST_S = 0.2    # 上昇のピークを探すのは レップの終わりのこの秒数後まで（レップの中に限る）。
                      # 広くすると、切っていない動画のラックインでのキーポイントの跳び（S002 set01: 0.1 s で 24 cm、
                      # 2.9 m/s）をピークとして拾った（2026-10-30）
@@ -206,6 +221,63 @@ def compare_set(feat: dict, kp_df, width, height, fps, imu_df, height_cm, expect
     return rows
 
 
+def match_reps(vid_bottoms, imu_bottoms, off, tol=MATCH_TOL_S) -> list:
+    """動画のレップと、IMU だけで区切ったレップを組にする（2026-12-04）。底の時刻（動画の秒と、IMU の秒 − 時刻合わせのずれ off）
+    の差が tol 秒以内の組のうち、差の小さい順に 1 対 1 で決める。底が取れなかったレップ（None）は飛ばす。
+    戻り値: [(動画のレップの番号 i, IMU のレップの番号 j, 底の時刻の差 = IMU − 動画 [s]), ...]（i の順）"""
+    cand = []
+    for i, a in enumerate(vid_bottoms):
+        for j, b in enumerate(imu_bottoms):
+            if a is None or b is None:
+                continue
+            gap = b - off - a
+            if abs(gap) <= tol:
+                cand.append((abs(gap), i, j, gap))
+    used_i, used_j, pairs = set(), set(), []
+    for _, i, j, gap in sorted(cand):
+        if i in used_i or j in used_j:
+            continue
+        used_i.add(i)
+        used_j.add(j)
+        pairs.append((i, j, gap))
+    return sorted(pairs)
+
+
+def compare_set_imu_only(feat: dict, kp_df, width, height, fps, imu_df, height_cm, expected_reps=None):
+    """
+    1 セットで、IMU だけでレップを区切って動画と比べる（分析計画 §6・§12 の 2。2026-12-04）。
+    compare_set は動画のレップの区間を IMU にもそのまま当てるので、区切りを共有する分だけ一致が良く出ている可能性がある。
+    ここでは IMU の速度（レップごとのドリフトの補正を含む）とレップの区間（下降の始まり〜ロックアウト）を、動画の区間を
+    使わずに IMU だけで決める（取り込みで時刻合わせが合わなかったときに IMU だけで数えるのと同じ。回数は申告の回数を手がかりにする）。
+    動画は compare_set と同じ（動画のレップの区間）。指標の定義（rep_metrics）も同じ。レップどうしは match_reps で組にする。
+    戻り値: (組にできたレップの行のリスト, {"n_video": 動画のレップ数, "n_imu": IMU だけで数えたレップ数, "n_matched": 組の数})。
+    時刻合わせが無い・動画のレップが無いときは ([], None)
+    """
+    off = feat.get("sync_offset_s")
+    pose_reps = feat.get("_pose_reps") or []
+    if off is None or not pose_reps:
+        return [], None
+    vid = video_motion(kp_df, width, height, fps, height_cm, expected_reps)
+    if vid is None:
+        return [], None
+    m = ef.imu_rep_velocity(imu_df, expected_reps=expected_reps)
+    t = m["t"]
+    imu = {"t": t, "z": ef.integrate_trapz(m["v"], m["dt"]), "v": m["v"]}
+    vm = [rep_metrics(vid["t"], vid["z"], vid["v"], r["start_t_s"], r["end_t_s"]) for r in pose_reps]
+    im = [rep_metrics(imu["t"], imu["z"], imu["v"], float(t[s]), float(t[e])) for s, e in zip(m["starts"], m["limits"])]
+    pairs = match_reps([x["bottom_t"] if x else None for x in vm], [x["bottom_t"] if x else None for x in im], off)
+    rows = []
+    for i, j, gap in pairs:
+        row = {"rep": i + 1, "imu_rep": j + 1}
+        for k, _, _, scale in METRICS:
+            row[f"imu_{k}"] = im[j][k] * scale
+            row[f"vid_{k}"] = vm[i][k] * scale
+            row[f"diff_{k}"] = (vm[i][k] - im[j][k]) * scale
+        row["bottom_gap_s"] = gap
+        rows.append(row)
+    return rows, {"n_video": len(pose_reps), "n_imu": int(len(m["starts"])), "n_matched": len(rows)}
+
+
 # ---------------------------------------------------------------------------
 # 集計
 # ---------------------------------------------------------------------------
@@ -222,6 +294,28 @@ def agreement(a, b) -> dict:
     return {"n": int(len(a)), "imu_mean": float(a.mean()), "vid_mean": float(b.mean()),
             "bias": bias, "sd": sd, "loa_low": bias - 1.96 * sd, "loa_high": bias + 1.96 * sd,
             "r": r, "ratio": float(b.mean() / a.mean()) if a.mean() != 0 else float("nan")}
+
+
+def set_boot_ci(reps: pd.DataFrame, k: str, n_boot: int = N_BOOT, seed: int = BOOT_SEED) -> dict:
+    """ずれの平均（動画 − IMU）と倍率（動画の平均 ÷ IMU の平均）の 95 % 信頼区間（分析計画 §6・§12 の 2。2026-12-04）。
+    同じセットのレップは似るので、セットを単位に選び直す: セットを戻しながら同じ数だけ選び、選んだセットのレップすべてで
+    ずれの平均と倍率を計算し直すことを n_boot 回くり返し、真ん中の 95 %（2.5・97.5 パーセンタイル）を区間にする
+    （レップを 1 つずつ選び直すと区間が狭く出る）。セットが 2 つ未満なら選び直せないので NaN"""
+    out = {"bias_ci_low": np.nan, "bias_ci_high": np.nan, "ratio_ci_low": np.nan, "ratio_ci_high": np.nan}
+    t = pd.DataFrame({"g": reps[[c for c in SET_KEY if c in reps]].astype(str).agg("/".join, axis=1),
+                      "a": pd.to_numeric(reps[f"imu_{k}"], errors="coerce"),
+                      "b": pd.to_numeric(reps[f"vid_{k}"], errors="coerce")}).dropna()
+    grp = t.groupby("g").agg(sa=("a", "sum"), sb=("b", "sum"), c=("a", "size"))
+    if len(grp) < 2:
+        return out
+    n = len(grp)
+    w = np.random.default_rng(seed).multinomial(n, np.full(n, 1.0 / n), size=n_boot).astype(float)
+    sa, sb, c = (grp[x].to_numpy(float) for x in ("sa", "sb", "c"))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bias, ratio = (w @ (sb - sa)) / (w @ c), (w @ sb) / (w @ sa)
+    out["bias_ci_low"], out["bias_ci_high"] = (float(x) for x in np.percentile(bias, [2.5, 97.5]))
+    out["ratio_ci_low"], out["ratio_ci_high"] = (float(x) for x in np.percentile(ratio, [2.5, 97.5]))
+    return out
 
 
 def agreement_rm(d, sets) -> dict:
@@ -254,6 +348,7 @@ def agreement_rm(d, sets) -> dict:
 
 
 SET_KEY = ["subject_id", "session_id", "set_no"]     # 1 セットを決める列
+CI_COLS = ["bias_ci_low", "bias_ci_high", "ratio_ci_low", "ratio_ci_high"]   # set_boot_ci の列
 
 
 def summarize(reps: pd.DataFrame) -> pd.DataFrame:
@@ -269,7 +364,8 @@ def summarize(reps: pd.DataFrame) -> pd.DataFrame:
         rm.pop("n")                                    # レップの数は agreement の n と同じ
         if not has_sets:
             rm["n_sets"] = np.nan
-        rows.append({"metric": k, "name": name, "unit": unit, **agreement(a, b), **rm})
+        ci = set_boot_ci(reps, k) if has_sets else {c: np.nan for c in CI_COLS}   # 2026-12-04
+        rows.append({"metric": k, "name": name, "unit": unit, **agreement(a, b), **rm, **ci})
     return pd.DataFrame(rows)
 
 
@@ -377,6 +473,51 @@ def print_rm(s):
               f"（{int(s.n_sets)} セット。差の SD {s.sd:.3f} → {s.sd_rm:.3f}）")
 
 
+def print_summary(summ: pd.DataFrame):
+    """指標ごとの一致を画面に出す（ずれの平均と倍率の 95 % 信頼区間も。2026-12-04）"""
+    for s in summ.itertuples():
+        if s.n >= 2:
+            print(f"  {s.name:<6} IMU {s.imu_mean:.3f} / 動画 {s.vid_mean:.3f} {s.unit}  差 {s.bias:+.3f}"
+                  f"（95 % 一致限界 {s.loa_low:+.3f}〜{s.loa_high:+.3f}）  r {s.r:.2f}  倍率 {s.ratio:.2f}")
+            print_rm(s)
+            if not np.isnan(s.bias_ci_low):
+                print(f"         95 % 信頼区間（セットを単位に選び直した）: 差 {s.bias_ci_low:+.3f}〜{s.bias_ci_high:+.3f}、"
+                      f"倍率 {s.ratio_ci_low:.3f}〜{s.ratio_ci_high:.3f}")
+
+
+def date_arg(s: str) -> str:
+    """引数の日付（YYYY-MM-DD。features_all.csv の date 列と同じ書き方）"""
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"日付は YYYY-MM-DD で書いてください（例: 2026-11-30）: {s}")
+
+
+def select_rows(df: pd.DataFrame, subject=None, date_from=None, date_to=None) -> pd.DataFrame:
+    """人（subject）と日（date_from〜date_to、その日を含む）で絞る。日で絞るときは日付の無いセットを使わない
+    （分析計画 §6 の「確かめに使う日だけの値」。2026-12-04）"""
+    out = df
+    if subject:
+        out = out[out["subject_id"] == subject]
+    if date_from or date_to:
+        d = out["date"].fillna("").astype(str)
+        keep = d != ""
+        if date_from:
+            keep &= d >= date_from
+        if date_to:
+            keep &= d <= date_to
+        out = out[keep]
+    return out
+
+
+def out_suffix(subject=None, date_from=None, date_to=None) -> str:
+    """日で絞ったときの出力の名前の後ろ（例: _S001_20261130-20270110）。絞らなければ ""（今までと同じ名前）"""
+    if not (date_from or date_to):
+        return ""
+    day = lambda d, alt: d.replace("-", "") if d else alt          # noqa: E731
+    return f"_{subject or 'all'}_{day(date_from, 'first')}-{day(date_to, 'last')}"
+
+
 def eligible_rows(df: pd.DataFrame) -> pd.DataFrame:
     """時刻合わせが合い、IMU・動画のどちらも学習から外れていないセット"""
     keep = []
@@ -390,17 +531,24 @@ def main():
     ap = argparse.ArgumentParser(description="動画と IMU のレップ単位の一致度（RQ2）")
     ap.add_argument("--subject", type=str, default=None, help="例: S001（省略時は全員）")
     ap.add_argument("--input", type=str, default=str(FEATURES_CSV))
+    ap.add_argument("--from", dest="date_from", type=date_arg, default=None,
+                    help="この日から（YYYY-MM-DD、その日を含む。確かめに使う日だけの値は 2026-11-30。分析計画 §6）")
+    ap.add_argument("--to", dest="date_to", type=date_arg, default=None, help="この日まで（YYYY-MM-DD、その日を含む）")
     args = ap.parse_args()
+    if args.date_from and args.date_to and args.date_from > args.date_to:
+        sys.exit(f"[ERROR] --from（{args.date_from}）が --to（{args.date_to}）より後です")
 
-    df = pd.read_csv(args.input)
-    if args.subject:
-        df = df[df["subject_id"] == args.subject]
+    df = select_rows(pd.read_csv(args.input), args.subject, args.date_from, args.date_to)
+    suffix = out_suffix(args.subject, args.date_from, args.date_to)
+    if suffix:
+        print(f"[日] {args.date_from or '最初'}〜{args.date_to or '最後'}（その日を含む）。出力の名前の後ろに {suffix}")
     use = eligible_rows(df)
     print(f"[対象] {len(use)} / {len(df)} セット（時刻合わせが合い、IMU・動画とも学習に使えるもの）")
 
     trials = {(m.parent.parent.name, m.parent.name, s): (imu, kp, vid, m, out)
               for imu, kp, vid, m, s, out in ef.find_trials(filter_subject=args.subject)}
     all_rows, n_calib, stale = [], 0, []
+    io_rows, io_sets = [], []          # IMU だけで区切ったときの比較（2026-12-04）
     for row in use.to_dict("records"):
         key = (row["subject_id"], row["session_id"], int(row["set_no"]))
         if key not in trials:
@@ -421,11 +569,21 @@ def main():
             stale.append(key)
         rows = compare_set(feat, kp_df, w, h, fps, imu_df,
                            prof["height_cm"], expected_reps=row.get("reps_completed"))
+        info = {"subject_id": key[0], "session_id": key[1], "set_no": key[2], "date": row.get("date"),
+                "weight_kg": row.get("weight_kg"), "rpe": row.get("rpe"),
+                "sync_r": row.get("sync_r"), "sync_margin": row.get("sync_margin")}
         for r in rows:
-            r.update({"subject_id": key[0], "session_id": key[1], "set_no": key[2], "date": row.get("date"),
-                      "weight_kg": row.get("weight_kg"), "rpe": row.get("rpe"),
-                      "sync_r": row.get("sync_r"), "sync_margin": row.get("sync_margin")})
-        print(f"  {key[0]}/{key[1]} set{key[2]:02d}: {len(rows)} レップ（申告 {row.get('reps_completed')}）")
+            r.update(info)
+        io, io_n = compare_set_imu_only(feat, kp_df, w, h, fps, imu_df, prof["height_cm"],
+                                        expected_reps=row.get("reps_completed"))
+        for r in io:
+            r.update(info)
+        io_rows += io
+        if io_n:
+            io_sets.append({**{c: info[c] for c in ("subject_id", "session_id", "set_no", "date", "rpe")},
+                            "reps_completed": row.get("reps_completed"), **io_n})
+        io_note = f"、IMU だけで数えると {io_n['n_imu']}" if io_n else ""
+        print(f"  {key[0]}/{key[1]} set{key[2]:02d}: {len(rows)} レップ（申告 {row.get('reps_completed')}{io_note}）")
         all_rows += rows
 
     if not all_rows:
@@ -441,18 +599,14 @@ def main():
     sets = per_set(reps)
 
     OUT_DIR.mkdir(exist_ok=True)
-    reps.to_csv(OUT_DIR / "rep_compare_video_imu.csv", index=False, encoding="utf-8-sig")
-    summ.to_csv(OUT_DIR / "rep_compare_video_imu_summary.csv", index=False, encoding="utf-8-sig")
-    sets.to_csv(OUT_DIR / "rep_compare_video_imu_sets.csv", index=False, encoding="utf-8-sig")
-    fig_bland_altman(reps, summ, OUT_DIR / "fig_bland_altman_video_imu.png")
-    fig_identity(reps, summ, OUT_DIR / "fig_identity_video_imu.png")
+    reps.to_csv(OUT_DIR / f"rep_compare_video_imu{suffix}.csv", index=False, encoding="utf-8-sig")
+    summ.to_csv(OUT_DIR / f"rep_compare_video_imu_summary{suffix}.csv", index=False, encoding="utf-8-sig")
+    sets.to_csv(OUT_DIR / f"rep_compare_video_imu_sets{suffix}.csv", index=False, encoding="utf-8-sig")
+    fig_bland_altman(reps, summ, OUT_DIR / f"fig_bland_altman_video_imu{suffix}.png")
+    fig_identity(reps, summ, OUT_DIR / f"fig_identity_video_imu{suffix}.png")
 
     print(f"\n[一致度] レップ {len(reps)}・セット {len(sets)}・被験者 {reps['subject_id'].nunique()} 人（参考値）")
-    for s in summ.itertuples():
-        if s.n >= 2:
-            print(f"  {s.name:<6} IMU {s.imu_mean:.3f} / 動画 {s.vid_mean:.3f} {s.unit}  差 {s.bias:+.3f}"
-                  f"（95 % 一致限界 {s.loa_low:+.3f}〜{s.loa_high:+.3f}）  r {s.r:.2f}  倍率 {s.ratio:.2f}")
-            print_rm(s)
+    print_summary(summ)
     vl = sets.dropna(subset=["imu_vl_pct", "vid_vl_pct"])
     if len(sets):
         print(f"  MCV の倍率（セットごと）{sets['mcv_ratio'].min():.2f}〜{sets['mcv_ratio'].max():.2f}、"
@@ -463,7 +617,22 @@ def main():
               f"差 {a['bias']:+.1f} ポイント（95 % 一致限界 {a['loa_low']:+.1f}〜{a['loa_high']:+.1f}）  r {a['r']:.2f}")
     print(f"  時刻合わせの確認: 底の時刻の差 中央値 {reps['bottom_gap_s'].median():+.3f} s"
           f"（{reps['bottom_gap_s'].min():+.2f}〜{reps['bottom_gap_s'].max():+.2f}）")
-    print(f"\n[OK] {OUT_DIR / 'rep_compare_video_imu.csv'} ほか（summary / sets / 図 2 枚）")
+    # IMU だけで区切ったときの比較（2026-12-04。分析計画 §12 の 2）
+    if io_rows:
+        io = pd.DataFrame(io_rows)
+        head = lead + ["imu_rep"]
+        io = io[head + [c for c in io.columns if c not in head]]
+        io_summ, io_s = summarize(io), pd.DataFrame(io_sets)
+        io.to_csv(OUT_DIR / f"rep_compare_video_imu_imuonly{suffix}.csv", index=False, encoding="utf-8-sig")
+        io_summ.to_csv(OUT_DIR / f"rep_compare_video_imu_imuonly_summary{suffix}.csv", index=False, encoding="utf-8-sig")
+        io_s.to_csv(OUT_DIR / f"rep_compare_video_imu_imuonly_sets{suffix}.csv", index=False, encoding="utf-8-sig")
+        same = int((io_s["n_imu"] == io_s["n_video"]).sum())
+        print("\n[IMU だけで区切ったとき]（動画のレップの区間を IMU に当てずに、IMU の波形だけでレップを区切って比べ直した。参考値）")
+        print(f"  IMU で数えたレップの数が動画と同じセット {same} / {len(io_s)}、組にできたレップ "
+              f"{int(io_s['n_matched'].sum())} / {int(io_s['n_video'].sum())}（動画のレップのうち、底の時刻の差が "
+              f"{MATCH_TOL_S:g} 秒以内）")
+        print_summary(io_summ)
+    print(f"\n[OK] {OUT_DIR / f'rep_compare_video_imu{suffix}.csv'} ほか（summary / sets / 図 2 枚 / imuonly）")
 
 
 if __name__ == "__main__":

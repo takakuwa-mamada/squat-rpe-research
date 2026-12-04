@@ -1058,6 +1058,17 @@ def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     assert {"A_within", "T_timeseries"} <= set(pred["scheme"])
     m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
     assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-10-05", "rpe"].mean())
+    # 分析計画 §12 の 3（2026-12-04）: report.md にコードの版・入力の SHA-256・引数と、§5 の判定を出す。点数を付けたのは 4 日なので
+    # 判定しない。確かめに使う日（2026-11-30 以降）より前の日なので、確証的分析の結論ではないと書く
+    import hashlib
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert hashlib.sha256(csv.read_bytes()).hexdigest() in report
+    assert "コードの版" in report and "--score-from 2026-10-05 --score-to 2026-10-08" in report
+    import sklearn
+    assert f"scikit-learn {sklearn.__version__}" in report and f"numpy {np.__version__}" in report
+    assert "判定しない（比べた日が" in report and "確証的分析の結論ではない" in report
+    pc = pd.read_csv(out / "plan_comparisons.csv").fillna("")
+    assert pc[pc["scheme"] == "T_timeseries"].set_index("comparison").loc["V − P", "judgment"].startswith("判定しない")
     a5 = pred[(pred["scheme"] == "A_within") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
     other = df[(df["date"] <= "2026-10-08") & (df["session_id"] != "SES005")]          # 10/09〜10/12 は入れない
     assert len(a5) == 7 and np.allclose(a5["pred"], other["rpe"].mean())
@@ -2323,3 +2334,184 @@ def test_feature_vs_rpe_runs_end_to_end(tmp_path):
             "r_partial_hi", "d_mae", "d_mae_lo", "d_mae_hi", "days_better", "days_worse"} <= set(res.columns)
     first = out.read_bytes()
     assert run().returncode == 0 and out.read_bytes() == first
+
+
+# ---------------------------------------------------------------------------
+# 分析計画 §5 の判定（2026-12-04。副の問い 4 の幅 0.25 を足した）と §12 の 3（確かめの結果を出すコマンド）
+# ---------------------------------------------------------------------------
+def test_plan_judgment_follows_the_rules_in_the_plan():
+    """分析計画 §5 の判定: 主な問い（V − P）は区間と 0、副の問い 4（I − V）は区間の両端が ±0.25 の中か。
+    区間の端は丸める前の値で見る（§8 の診断の上の端 +0.0019 は 0 をまたぐ。I − V の端がちょうど 0.25 なら中に入らない）。
+    比べた日が 5 日未満なら判定しない。ほかの副の問いは判定しない（空の文字列）"""
+    import train_rpe_model as trm
+    j = trm.plan_judgment
+    assert j("V − P", -0.9, -0.1, 8) == "V の方が当たる"
+    assert j("V − P", 0.1, 0.9, 8) == "P の方が当たる"
+    assert j("V − P", -1.055, 0.0019, 8) == "区別がつかない"
+    assert j("V − P", -0.9, -0.1, 4) == "判定しない（比べた日が 4 日で、5 日未満）"
+    assert j("I − V", -0.11, 0.10, 9) == "IMU と同じくらい当たる"
+    assert j("I − V", -0.30, 0.10, 9) == "IMU と同じくらいとは言えない"
+    assert j("I − V", -0.11, 0.25, 9) == "IMU と同じくらいとは言えない"
+    assert j("I − V", 0.26, 0.50, 9) == "IMU と同じくらいとは言えない"
+    assert j("I − V", -0.11, 0.10, 3).startswith("判定しない")
+    assert j("V − M", -0.9, -0.1, 8) == "" and j("F − V", -0.1, 0.1, 8) == ""
+    assert trm.PLAN_EQUIV_MARGIN == 0.25 and trm.PLAN_MIN_DAYS == 5
+
+
+def test_plan_table_judges_only_in_the_main_evaluation():
+    """判定（§5）は時系列に沿った評価（主）の V − P と I − V だけに付け、日を 1 つずつ外す評価（副）とほかの組には付けない。
+    6 日 × 2 セットで、誤差は V 0.5・P 1.0・I 0.4（どの日も同じ）→ V − P −0.5（区間もすべて −0.5）、I − V −0.1。
+    4 日だけなら判定しない"""
+    import train_rpe_model as trm
+
+    def pred_days(n_days):
+        rows = []
+        for sch in ("T_timeseries", "A_within"):
+            for c, m, e in [("video_lrv", "linear", 0.5), ("prev_e1rm", "epley", 1.0), ("mean_rpe", "mean", 1.2),
+                            ("context", "linear", 1.5), ("video_all", "ridge", 0.6), ("imu_lrv", "linear", 0.4)]:
+                p = boot_pred({f"SES{d:03d}": [e, e] for d in range(2, 2 + n_days)}, c)
+                rows.append(p.assign(scheme=sch, model=m, train_set="rpe>=5"))
+        return pd.concat(rows)
+    t = trm.plan_table(pred_days(6), "rpe>=5", "rpe>=6", 6.0, n_boot=200, seed=0)
+    j = t.set_index(["scheme", "comparison"])["judgment"]
+    assert j[("T_timeseries", "V − P")] == "V の方が当たる"
+    assert j[("T_timeseries", "I − V")] == "IMU と同じくらい当たる"
+    assert j[("T_timeseries", "V − M")] == "" and j[("T_timeseries", "F − V")] == ""
+    assert (t[t["scheme"] == "A_within"]["judgment"] == "").all()
+    t4 = trm.plan_table(pred_days(4), "rpe>=5", "rpe>=6", 6.0, n_boot=200, seed=0)
+    vp = t4[(t4["scheme"] == "T_timeseries") & (t4["comparison"] == "V − P")].iloc[0]
+    assert vp["n_units"] == 4 and vp["judgment"].startswith("判定しない")
+
+
+def test_plan_judgment_lines_say_whether_the_days_are_for_confirmation():
+    """report.md の判定（§5）: 主な問いと副の問い 4 の判定の文に、差と区間（丸めで 0 をまたぐかが見えなくならないよう小数第 3 位まで）と
+    比べた日の数を添える。点数を付けた日に、確かめに使う日（2026-11-30 以降に測った日）より前の日が入っていれば、
+    確証的分析の結論ではないと書く"""
+    import train_rpe_model as trm
+    tab = pd.DataFrame([
+        dict(scheme="T_timeseries", comparison="V − P", diff=-0.407, ci_low=-1.055, ci_high=0.0019, n_units=8,
+             judgment="区別がつかない"),
+        dict(scheme="T_timeseries", comparison="I − V", diff=-0.01, ci_low=-0.11, ci_high=0.10, n_units=9,
+             judgment="IMU と同じくらい当たる"),
+        dict(scheme="A_within", comparison="V − P", diff=-0.3, ci_low=-0.6, ci_high=-0.1, n_units=9, judgment="")])
+    lines = "\n".join(trm.plan_judgment_lines(tab, confirm_only=True))
+    assert "主な問い（V − P）: **区別がつかない**" in lines
+    assert "-1.055〜+0.002" in lines and "比べた日 8 日" in lines
+    assert "副の問い 4（I − V" in lines and "**IMU と同じくらい当たる**" in lines
+    assert "確証的分析の結論ではない" not in lines
+    assert "確証的分析の結論ではない" in "\n".join(trm.plan_judgment_lines(tab, confirm_only=False))
+    days = pd.DataFrame({"date": ["2026-11-29", "2026-12-02", "2026-12-05"], "scored": [False, True, True]})
+    assert trm.scored_days_are_confirmatory(days)
+    assert not trm.scored_days_are_confirmatory(days.assign(scored=True))      # 11/29（探索的分析の日）が入る
+    assert not trm.scored_days_are_confirmatory(days.assign(scored=False))     # 点数を付けた日が無い
+    assert not trm.scored_days_are_confirmatory(days.assign(date=["", "", ""], scored=True))   # 日付が無い
+
+
+def test_report_records_the_code_version_and_the_input_fingerprint(tmp_path):
+    """だれが回しても同じ数字が出たかを後で確かめられるように（分析計画 §12 の 3）、コードの版（git のコミット）と
+    入力の SHA-256（中身が 1 バイトでも違えば変わる値）を出す。git で読めない所では「不明」。
+    乱数の出し方や計算はライブラリの版で変わりうるので、Python と numpy・pandas・scikit-learn の版も出す"""
+    import re
+    import hashlib
+    import platform
+    import sklearn
+    import train_rpe_model as trm
+    f = tmp_path / "x.csv"
+    f.write_bytes(b"a,b\n1,2\n")
+    assert trm.file_sha256(f) == hashlib.sha256(b"a,b\n1,2\n").hexdigest()
+    assert trm.code_version(tmp_path).startswith("不明")
+    assert re.match(r"[0-9a-f]{40}", trm.code_version(SCRIPT_DIR.parent))
+    v = trm.library_versions()
+    for name, ver in (("Python", platform.python_version()), ("numpy", np.__version__),
+                      ("pandas", pd.__version__), ("scikit-learn", sklearn.__version__)):
+        assert f"{name} {ver}" in v
+
+
+# ---------------------------------------------------------------------------
+# 分析計画 §12 の 2（2026-12-04）: 動画と IMU の一致に、セットを単位にしたブートストラップの 95 % 信頼区間と、
+# IMU だけでレップを区切ったときの比較を足す。§6 の「確かめに使う日だけの値」を出すため、日付で絞れるようにする
+# ---------------------------------------------------------------------------
+def two_set_reps(diff_second=0.2) -> pd.DataFrame:
+    """2 セット × 10 レップ。IMU はどれも 0.5、動画は 1 セット目が IMU と同じ、2 セット目が diff_second だけ大きい"""
+    import compare_video_imu as cv
+    rows = []
+    for ses, d in (("SES001", 0.0), ("SES002", diff_second)):
+        for rep in range(1, 11):
+            row = {"subject_id": "S001", "session_id": ses, "set_no": 1, "rep": rep}
+            for k, _, _, _ in cv.METRICS:
+                row[f"imu_{k}"], row[f"vid_{k}"], row[f"diff_{k}"] = 0.5, 0.5 + d, d
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def test_summarize_adds_intervals_that_resample_sets():
+    """ずれの平均（動画 − IMU）と倍率（動画 ÷ IMU）の 95 % 信頼区間は、セットをまとめて選び直す（同じセットのレップは似るため）。
+    ずれが 0 のセットと 0.2 のセットなら、選び直したずれの平均は 0・0.1・0.2 のどれかなので、区間は 0〜0.2、倍率は 1.0〜1.4
+    （レップを 1 つずつ選び直すと 0.06〜0.14 くらいに狭く出る）。今までの列の値は変えない。同じ乱数の種なら同じ。
+    セットの列が無い表では NaN"""
+    import compare_video_imu as cv
+    reps = two_set_reps()
+    s = cv.summarize(reps).set_index("metric").loc["mcv"]
+    assert np.isclose(s["bias"], 0.1) and np.isclose(s["ratio"], 1.2)
+    assert np.isclose(s["bias_ci_low"], 0.0) and np.isclose(s["bias_ci_high"], 0.2)
+    assert np.isclose(s["ratio_ci_low"], 1.0) and np.isclose(s["ratio_ci_high"], 1.4)
+    assert cv.summarize(reps).equals(cv.summarize(reps))
+    s2 = cv.summarize(reps.drop(columns=["session_id", "set_no"])).set_index("metric").loc["mcv"]
+    assert np.isnan(s2["bias_ci_low"]) and np.isnan(s2["ratio_ci_high"]) and np.isclose(s2["bias"], 0.1)
+
+
+def test_match_reps_pairs_each_video_rep_with_the_nearest_imu_rep():
+    """IMU だけで区切ったレップと動画のレップは、底の時刻（IMU の時刻 − 時刻合わせのずれ）が近いものを 1 対 1 で組にする。
+    動画の 2 回目に近い IMU のレップが無ければ組にしない（IMU の取りこぼし）。IMU にだけあるレップ（7.5 秒）も組にしない。
+    1 つの動画のレップに IMU のレップが 2 つ近ければ、近い方（+0.02 秒）だけ。底が取れなかったレップ（None）は飛ばす"""
+    import compare_video_imu as cv
+    pairs = cv.match_reps([1.0, 3.0, 5.0, None], [11.05, 15.02, 17.5, 15.3, None], off=10.0, tol=0.5)
+    assert [(i, j) for i, j, _ in pairs] == [(0, 0), (2, 1)]
+    assert np.allclose([g for _, _, g in pairs], [0.05, 0.02])
+
+
+def test_imu_rep_velocity_returns_where_each_rep_starts():
+    """IMU だけで数えたレップの区間を決めるため、各レップの下降の始まり（starts）も返す。始まり < 底 < 上昇のピーク ≤ ロックアウト"""
+    imu, _, _ = make_imu(n_reps=5)
+    m = ef.imu_rep_velocity(imu, expected_reps=5)
+    assert m["rep_source"] == "imu" and len(m["starts"]) == len(m["peaks"]) == 5
+    assert (m["starts"] < m["bottoms"]).all() and (m["bottoms"] < m["peaks"]).all() and (m["peaks"] <= m["limits"]).all()
+
+
+def test_compare_set_imu_only_segments_reps_without_video_windows(monkeypatch):
+    """IMU だけで区切ったときの比較: IMU の速度とレップの区間を、動画のレップの区間を使わずに決める（imu_rep_velocity に
+    rep_windows を渡さない）。肩とバーが同じ動きで換算の倍率も正しい合成データなら、5 レップすべてが組になり、MCV の倍率は 1 に近い"""
+    import compare_video_imu as cv
+    kp, _ = make_keypoints(n_reps=5, lead=1.0, tail=1.0)
+    imu, _ = imu_with_walkout_and_rack()
+    imu = m5_like_receive(imu)
+    feat = {**ef.compute_pose_features(kp, 720, 1280, 30.0, view="front", expected_reps=5),
+            **ef.sync_video_imu(kp, 720, 1280, 30.0, imu)}
+    height_cm = 0.45 / 0.9 / ef.SHOULDER_ANKLE_RATIO * 100
+    seen, real = [], ef.imu_rep_velocity
+
+    def spy(*a, **k):
+        seen.append(k.get("rep_windows"))
+        return real(*a, **k)
+    monkeypatch.setattr(ef, "imu_rep_velocity", spy)
+    rows, counts = cv.compare_set_imu_only(feat, kp, 720, 1280, 30.0, imu, height_cm, expected_reps=5)
+    assert seen == [None]
+    assert counts == {"n_video": 5, "n_imu": 5, "n_matched": 5}
+    r = pd.DataFrame(rows)
+    assert list(r["rep"]) == [1, 2, 3, 4, 5] and r["bottom_gap_s"].abs().max() < 0.25
+    s = cv.summarize(r).set_index("metric")
+    assert abs(s.loc["mcv", "ratio"] - 1) < 0.05 and abs(s.loc["ascent_s", "bias"]) < 0.1
+
+
+def test_compare_video_imu_selects_days_and_names_outputs_by_them():
+    """§6 の「確かめに使う日だけの値」: --from / --to（その日を含む）で日を絞る（日付の無いセットは使わない）。
+    絞ったときは出力の名前に人と日の範囲を付ける（全部の日の出力を上書きしない）。絞らなければ今までと同じ名前"""
+    import compare_video_imu as cv
+    df = pd.DataFrame({"subject_id": ["S001", "S001", "S001", "S002", "S001"],
+                       "date": ["2026-11-29", "2026-11-30", "2027-01-11", "2026-12-01", None]})
+    assert list(cv.select_rows(df, "S001", "2026-11-30", "2027-01-10").index) == [1]
+    assert list(cv.select_rows(df, None, None, "2027-01-10").index) == [0, 1, 3]
+    assert list(cv.select_rows(df, None, None, None).index) == [0, 1, 2, 3, 4]
+    assert cv.out_suffix("S001", "2026-11-30", "2027-01-10") == "_S001_20261130-20270110"
+    assert cv.out_suffix(None, None, "2027-01-10") == "_all_first-20270110"
+    assert cv.out_suffix("S001", None, None) == "" and cv.out_suffix(None, None, None) == ""

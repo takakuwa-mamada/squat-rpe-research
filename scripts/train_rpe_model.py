@@ -61,9 +61,17 @@
    （T では、点数を付ける日より前の日だけ）。--score-to より後に測った日は読み込んだところで外し、
    どの評価の学習にも、保存するモデルにも使わない（いつ回しても、締めの日までのデータで同じ数字が出るように。
    2026-12-01 ユーザー「後の日を外す」）。指定しなければ全部の日
+ 分析計画の判定（docs/分析計画.md §5。2026-12-04）:
+   時系列に沿った評価で、主な問い V − P は 95 % 信頼区間と 0（すべて下 →「V の方が当たる」、すべて上 →「P の方が当たる」、
+   またぐ →「区別がつかない」）、副の問い 4 の I − V は区間の両端が ±0.25（PLAN_EQUIV_MARGIN）の中なら「IMU と同じくらい当たる」、
+   そうでなければ「IMU と同じくらいとは言えない」。区間の端は丸める前の値で見る。比べた日が 5 日（PLAN_MIN_DAYS）未満なら判定しない。
+   点数を付けた日に 2026-11-30（PLAN_CONFIRM_FIRST_DAY。確かめに使う日の始まり）より前の日が入っていれば、
+   report.md に「確証的分析の結論ではない」と書く
 
  出力: models/<日時>/
-   report.md          結果のまとめ（表・図へのリンク・データの内訳・外したセット・学習データの範囲の比較）
+   report.md          結果のまとめ（表・図へのリンク・データの内訳・外したセット・学習データの範囲の比較）。
+                      冒頭にコードの版（git のコミット）・入力の SHA-256・引数・Python とライブラリの版
+                      （だれが回しても同じ数字が出たかを後で確かめるため。分析計画 §12 の 3。2026-12-04）
    results.csv        方式 × 条件 × モデル × 学習の範囲 × 評価の範囲 の MAE / RMSE / ±0.5・±1.0 以内率
    curves.csv         方式 C・D の k ごとの結果（学習の範囲・評価の範囲つき）
    predictions.csv    全予測（どのフォールドで予測したか付き）
@@ -73,7 +81,8 @@
                       日ごとの勝ち負け（wins / losses / ties = その日の MAE が左の条件の方が小さい・大きい・同じ日の数）と
                       そのセットの ±1 以内率（hit10 / ref_hit10）も（2026-12-01）
    plan_comparisons.csv  分析計画の比べ方（主な問い V − P と副の問い。T と A。計画で決めたモデルどうし）の差・95 % 信頼区間・
-                      各 MAE・±1 以内・日ごとの勝ち負け（2026-12-01。report.md の「分析計画の比べ方」）
+                      各 MAE・±1 以内・日ごとの勝ち負け（2026-12-01。report.md の「分析計画の比べ方」）。
+                      judgment = 分析計画 §5 の判定（時系列に沿った評価の V − P と I − V だけ。2026-12-04）
    fig_*.png          比較の棒グラフ、学習曲線、散布図、特徴量重要度
    <条件>__<モデル>.pkl, best.pkl   主結果の学習の範囲のセット全部で学習し直したモデル（predict_rpe.py 用。
                                     train_min_rpe = 学習に使った RPE の下限、pred_range = 予測を収める範囲、を持つ）
@@ -85,6 +94,7 @@
    python scripts\\train_rpe_model.py --train-min-rpe 5 --eval-min-rpe 6   # 既定値
    python scripts\\train_rpe_model.py --n-boot 5000 --seed 0               # 信頼区間の選び直しの回数・乱数の種（既定値）
    python scripts\\train_rpe_model.py --score-from 2026-11-30 --score-to 2027-01-10   # 点数を付ける日（その日を含む）
+                                       # ↑ 分析計画 §12 の 3 の、確かめの結果を出すコマンド（1/10 までは結果を本人に見せない）
 
  依存: pip install numpy pandas scikit-learn matplotlib joblib
 =============================================================================
@@ -94,6 +104,9 @@ import sys
 import json
 import argparse
 import warnings
+import hashlib
+import platform
+import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -166,6 +179,9 @@ PLAN_METHODS = {"V": ("video_lrv", "linear"), "P": (PREV_COND, "epley"), "M": (B
                 "C": ("context", "linear"), "F": ("video_all", "ridge"), "I": ("imu_lrv", "linear")}
 PLAN_PAIRS = [("V", "P"), ("V", "M"), ("V", "C"), ("F", "V"), ("I", "V")]   # 主な問い（V − P）と副の問い 1〜4（§1）
 PLAN_SCHEMES = ["T_timeseries", "A_within"]   # 主 = 時系列に沿った評価、副 = 日を 1 つずつ外す評価（§4）
+PLAN_EQUIV_MARGIN = 0.25    # 副の問い 4（I − V）で「IMU と同じくらい当たる」と言う幅（§5。2026-12-04 ユーザー「0.25で進めて」）
+PLAN_MIN_DAYS = 5           # 判定に要る、比べた日（両方で予測できた、点数を付けるセットがある日）の最低の数（§5）
+PLAN_CONFIRM_FIRST_DAY = "2026-11-30"   # 確かめに使う日の始まり（§0。この日以降に測った S001 の日）
 
 # report.md の「条件の説明」に出す文（スクリプトの中の名前を説明なしで使わないため）
 COND_DESC = {
@@ -605,11 +621,29 @@ def ci_tables(pred: pd.DataFrame, res_main: pd.DataFrame, train_set: str, eval_s
     return pd.DataFrame(ci_rows), pd.DataFrame(diff_rows)
 
 
+def plan_judgment(comparison: str, lo, hi, n_days) -> str:
+    """分析計画 §5 の判定の文（主な問い V − P と、副の問い 4 の I − V だけ。ほかの組は ""）。
+    V − P: 95 % 信頼区間がすべて 0 より下なら「V の方が当たる」、すべて上なら「P の方が当たる」、またげば「区別がつかない」。
+    I − V: 区間の両端が ±PLAN_EQUIV_MARGIN の中（端ちょうどは入らない）なら「IMU と同じくらい当たる」。
+    区間の端は丸める前の値で見る。比べた日が PLAN_MIN_DAYS 未満なら判定しない（選び直す日が少なすぎる）"""
+    if comparison not in ("V − P", "I − V"):
+        return ""
+    if n_days < PLAN_MIN_DAYS:
+        return f"判定しない（比べた日が {int(n_days)} 日で、{PLAN_MIN_DAYS} 日未満）"
+    if pd.isna(lo) or pd.isna(hi):
+        return "判定しない（区間が出ない）"
+    if comparison == "V − P":
+        return "V の方が当たる" if hi < 0 else ("P の方が当たる" if lo > 0 else "区別がつかない")
+    m = PLAN_EQUIV_MARGIN
+    return "IMU と同じくらい当たる" if -m < lo and hi < m else "IMU と同じくらいとは言えない"
+
+
 def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_boot: int = 5000,
                seed: int = 0) -> pd.DataFrame:
     """分析計画の比べ方（§1・§5。2026-12-01）: 時系列に沿った評価（主）・日を 1 つずつ外す評価（副）の順に、
     主な問い V − P と副の問い（V − M・V − C・F − V・I − V）の差・95 % 信頼区間・各 MAE・±1 以内・日ごとの勝ち負け。
-    モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。学習の範囲は train_set、点数は eval_min 以上の RPE"""
+    モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。学習の範囲は train_set、点数は eval_min 以上の RPE。
+    judgment = §5 の判定（時系列に沿った評価の V − P と I − V だけ。日を 1 つずつ外す評価とほかの組は ""。2026-12-04）"""
     rows = []
     for sch in PLAN_SCHEMES:
         p = pred[(pred["scheme"] == sch) & (pred["train_set"] == train_set)]
@@ -619,11 +653,79 @@ def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_bo
         for a, b in PLAN_PAIRS:
             if of[a].empty or of[b].empty:
                 continue
-            rows.append(dict(scheme=sch, train_set=train_set, eval_set=eval_set, comparison=f"{a} − {b}",
+            cmp = f"{a} − {b}"
+            d = mae_diff_ci(of[a], of[b], n_boot, seed)
+            rows.append(dict(scheme=sch, train_set=train_set, eval_set=eval_set, comparison=cmp,
                              condition=PLAN_METHODS[a][0], model=PLAN_METHODS[a][1],
-                             ref_condition=PLAN_METHODS[b][0], ref_model=PLAN_METHODS[b][1],
-                             **mae_diff_ci(of[a], of[b], n_boot, seed)))
+                             ref_condition=PLAN_METHODS[b][0], ref_model=PLAN_METHODS[b][1], **d,
+                             judgment=plan_judgment(cmp, d["ci_low"], d["ci_high"], d["n_units"])
+                             if sch == PLAN_SCHEMES[0] else ""))
     return pd.DataFrame(rows)
+
+
+def plan_judgment_lines(plan_tab: pd.DataFrame, confirm_only: bool) -> list:
+    """report.md の「分析計画の比べ方」に出す判定（§5。時系列に沿った評価の V − P と I − V）の行。
+    差と区間は小数第 3 位まで出す（第 2 位に丸めると、上の端 +0.002 が +0.00 になり、0 をまたぐかが見えなくなる）。
+    confirm_only が偽（点数を付けた日に、確かめに使う日より前の日が入っている）なら、確証的分析の結論ではないと書く"""
+    r = plan_tab[(plan_tab["scheme"] == PLAN_SCHEMES[0]) & (plan_tab["judgment"].fillna("") != "")]
+    if r.empty:
+        return []
+    names = {"V − P": "主な問い（V − P）",
+             "I − V": f"副の問い 4（I − V。区間の両端が ±{PLAN_EQUIV_MARGIN:g} の中なら「同じくらい」）"}
+    lines = ["### 判定（`docs/分析計画.md` §5。時系列に沿った評価で）", ""]
+    for x in r.itertuples():
+        ci = ("区間なし" if pd.isna(x.ci_low) or pd.isna(x.ci_high)
+              else f"95 % 信頼区間 {x.ci_low:+.3f}〜{x.ci_high:+.3f}")
+        lines.append(f"- {names[x.comparison]}: **{x.judgment}**（差 {x.diff:+.3f}、{ci}、比べた日 {int(x.n_units)} 日）")
+    lines.append("")
+    if confirm_only:
+        lines.append(f"点数を付けた日は、すべて確かめに使う日（{PLAN_CONFIRM_FIRST_DAY} 以降に測った日。計画 §0）。")
+    else:
+        lines.append(f"点数を付けた日に、確かめに使う日（{PLAN_CONFIRM_FIRST_DAY} 以降に測った日。計画 §0）より前の日が"
+                     "入っているので、これは確証的分析の結論ではない（計画の決まりを当てはめただけ）。")
+    return lines + [""]
+
+
+def scored_days_are_confirmatory(df: pd.DataFrame) -> bool:
+    """点数を付けた日（列 scored）がすべて、確かめに使う日（PLAN_CONFIRM_FIRST_DAY 以降に測った日。分析計画 §0）か。
+    点数を付けた日が無い・日付が無いときは偽"""
+    d = df.loc[df["scored"].astype(bool), "date"].fillna("").astype(str)
+    return bool(len(d)) and bool((d >= PLAN_CONFIRM_FIRST_DAY).all())
+
+
+def file_sha256(path) -> str:
+    """ファイルの SHA-256（中身が 1 バイトでも違えば変わる値。同じ値なら同じ入力。分析計画 §12 の 3）"""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def code_version(root) -> str:
+    """コードの版: git のコミット（40 文字）と、scripts/ にコミットしていない変更があるか。
+    git で読めない（git が無い・リポジトリの外）なら「不明」で始まる文（分析計画 §12 の 3）"""
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True, text=True,
+                              timeout=60)
+        if head.returncode != 0 or not head.stdout.strip():
+            return "不明（git で読めない）"
+        dirty = subprocess.run(["git", "status", "--porcelain", "--", "scripts"], cwd=str(root),
+                               capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return "不明（git が無い）"
+    if dirty.returncode != 0:
+        note = "コミットしていない変更があるかは不明"
+    else:
+        note = "コミットしていない変更あり" if dirty.stdout.strip() else "コミットしていない変更なし"
+    return f"{head.stdout.strip()}（scripts/ に{note}）"
+
+
+def library_versions() -> str:
+    """Python と、数字に効くライブラリの版（乱数の出し方や計算はライブラリの版で変わりうる。分析計画 §12 の 3）"""
+    import sklearn
+    return (f"Python {platform.python_version()}、numpy {np.__version__}、pandas {pd.__version__}、"
+            f"scikit-learn {sklearn.__version__}")
 
 
 def ci_vs_zero(lo, hi) -> str:
@@ -882,6 +984,7 @@ def main():
                           f"（RPE {r['rpe']:g}）{name}: {r[f'excl_{part}']}")
     # 点数を付ける日（--score-from / --score-to）。学習には範囲より前の日も使う
     df = mark_scored(df, args.score_from, args.score_to)
+    confirm_only = scored_days_are_confirmatory(df)      # 分析計画 §5 の判定に添える（2026-12-04）
     score_note = ""
     if args.score_from or args.score_to:
         sc = df[df["scored"]]
@@ -1026,6 +1129,10 @@ def main():
     # レポート
     lines = [f"# RPE 推定 評価レポート（{datetime.now():%Y-%m-%d %H:%M}）", "",
              f"入力: `{Path(args.input).name}`　試技 {len(df)}　被験者 {df['subject_id'].nunique()} 人", "",
+             f"コードの版（git のコミット）: {code_version(PROJECT_ROOT)}。入力の SHA-256: `{file_sha256(args.input)}`"
+             "（中身が 1 バイトでも違えば変わる値。同じなら同じ入力。分析計画 §12 の 3）", "",
+             f"コマンド: `python scripts\\train_rpe_model.py {subprocess.list2cmdline(sys.argv[1:])}`", "",
+             f"Python とライブラリの版: {library_versions()}", "",
              f"主結果は「学習: {label_train(main_train)}／評価: {label_eval(main_eval)}」。"
              f"学習データの範囲の比較は後半の表。", ""]
     if score_note:
@@ -1066,6 +1173,7 @@ def main():
                   f"区間は日を単位にしたブートストラップ（{args.n_boot} 回、乱数の種 {args.seed}）。"
                   "「区間と 0」は丸める前の区間の端で見た（値は `plan_comparisons.csv`）。"
                   "日ごとの勝ち負けは、その日の MAE が左の方が小さい日・大きい日・同じ日の数。", ""]
+        lines += plan_judgment_lines(plan_tab, confirm_only)       # §5 の判定（2026-12-04）
         for sch in PLAN_SCHEMES:
             r = plan_tab[plan_tab["scheme"] == sch]
             if r.empty:
