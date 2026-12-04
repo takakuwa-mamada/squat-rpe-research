@@ -2213,3 +2213,113 @@ def test_compare_side_imu_applies_saved_calibration(tmp_path):
     assert len(before) == len(after) == 5
     assert abs(ratio(after) / ratio(before) - 1.045) < 0.01
     assert abs(ratio(after) - 1.0) < 0.05
+
+
+# ---------------------------------------------------------------------------
+# 動画の特徴ごとの RPE との関係（feature_vs_rpe.py。探索的分析。研究コンテキスト §7.12。2026-12-04）
+# ---------------------------------------------------------------------------
+def test_feature_vs_rpe_partial_r_removes_what_speed_explains():
+    """速度の分を除いた相関（偏相関）: 特徴と RPE が速度を通してだけ関係するなら 0 に近く、
+    速度とは別にも関係するなら残る"""
+    import feature_vs_rpe as fr
+    rng = np.random.default_rng(0)
+    z, e1, e2, e3 = rng.normal(size=(4, 4000))
+    x, y = z + e1, z + e2                                   # 速度（z）を通してだけ関係する
+    assert fr.corr(x, y) > 0.4 and abs(fr.partial_r(x, y, z[:, None])) < 0.05
+    y2 = z + e1 + 0.5 * e3                                  # 速度とは別にも関係する: 残りどうしの相関は 1 / √1.25
+    assert abs(fr.partial_r(x, y2, z[:, None]) - 1 / np.sqrt(1.25)) < 0.03
+
+
+def test_feature_vs_rpe_within_day_correlation_ignores_day_offsets():
+    """同じ日の中の相関は、日ごとの平均を引いてから取る。日どうしでは逆向きでも、日の中で一緒に動けば +1。
+    セットが 1 つの日は入らない"""
+    import feature_vs_rpe as fr
+    g = np.array(["d1"] * 3 + ["d2"] * 3 + ["d3"] * 3 + ["d4"])
+    rpe = np.array([5, 6, 7, 6, 7, 8, 7, 8, 9, 5], float)
+    x = np.array([10, 11, 12, 0, 1, 2, -10, -9, -8, 100], float)
+    assert fr.corr(x[:9], rpe[:9]) < 0
+    assert fr.within_r(x, rpe, g) == pytest.approx(1.0)
+
+
+def test_feature_vs_rpe_uses_only_days_up_to_the_last_day(tmp_path):
+    """既定では 2026-11-29 までの日だけを使う（11/30 以降の S001 の日は確かめに使う日。分析計画 §10 の 3）。
+    使わなかったセットの数を返す"""
+    import feature_vs_rpe as fr
+    df = synthetic_features()
+    late = (df["subject_id"] == "S001") & df["session_id"].isin(["SES011", "SES012"])
+    df.loc[late, "date"] = np.where(df.loc[late, "session_id"] == "SES011", "2026-11-30", "2026-12-02")
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+    assert fr.EXPLORATORY_LAST_DAY == "2026-11-29"
+    d, n_later = fr.load_sets(csv, "S001", fr.EXPLORATORY_LAST_DAY)
+    assert n_later == int(late.sum()) == 14
+    assert set(d["subject_id"]) == {"S001"} and d["date"].max() <= "2026-11-29"
+    assert set(d["session_id"]) == {f"SES{s:03d}" for s in range(1, 11)}
+
+
+def test_feature_vs_rpe_errors_match_the_evaluation_script():
+    """③ の「速度だけ」の当て方は、評価スクリプトの評価 A（video_lrv・線形回帰・学習 RPE 5 以上・点数は RPE 6 以上）と同じ"""
+    import feature_vs_rpe as fr
+    import train_rpe_model as trm
+    df = synthetic_features()
+    df = df[df["subject_id"] == "S001"].copy()
+    df.loc[df.index[::5], "rpe"] = 4.0               # RPE 5 未満のセットも入れて、学習の範囲（5 以上）が効くようにする
+    df = trm.mark_unusable(df)
+    cond = {"cols": [trm.VIDEO_LRV], "key": [trm.VIDEO_KEY], "models": ["linear"], "needs": ["video"]}
+    ref = pd.DataFrame(trm.scheme_within(df, {"video_lrv": cond}, {"rpe>=5": 5.0}, 3, trm.Log()))
+    ref = ref[ref["rpe"] >= 6]
+    e = fr.loso_errors(trm.eligible(df, cond), {"V": [trm.VIDEO_LRV]})
+    assert len(e) == len(ref) > 0
+    assert np.isclose(e["err_V"].mean(), (ref["pred"] - ref["rpe"]).abs().mean())
+
+
+def test_feature_vs_rpe_day_detail_compares_the_hardest_and_lightest_sets():
+    """日ごとの中身: いちばんきついセット（同じ RPE が複数なら平均）と、いちばん軽いセットの値を比べる。
+    セットが 1 つの日は入らない"""
+    import feature_vs_rpe as fr
+    a = pd.DataFrame({"session_id": ["A"] * 3 + ["B"] * 2 + ["C"] * 2 + ["D"],
+                      "date": ["2026-10-01"] * 3 + ["2026-10-02"] * 2 + ["2026-10-03"] * 2 + ["2026-10-04"],
+                      "rpe": [6, 8, 8, 6, 7, 7, 9, 8],
+                      "f": [1.0, 2.0, 4.0, 5.0, 6.0, 3.0, 1.0, 0.0]})
+    det = fr.day_detail(a, "f")
+    assert (det["larger"], det["smaller"], det["same"]) == (2, 1, 0)
+    assert [r["date"] for r in det["days"]] == ["2026-10-01", "2026-10-02", "2026-10-03"]
+    assert det["days"][0]["hardest"] == pytest.approx(3.0) and det["days"][0]["lightest"] == pytest.approx(1.0)
+    assert det["r_within"] == pytest.approx(fr.within_r(a["f"].to_numpy(), a["rpe"].to_numpy(),
+                                                        a["session_id"].to_numpy()))
+
+
+def test_feature_vs_rpe_day_detail_names_the_day_that_weakens_the_relation_most():
+    """1 日ずつ抜いたとき、関係がいちばん弱くなる（0 に近づく）日を返す。相関がマイナスなら、抜いた後の相関がいちばん大きい日
+    （2026-12-04: 作業用の確認では、マイナスのときにいちばん強くなる日を出していた）"""
+    import feature_vs_rpe as fr
+    a = pd.DataFrame({"session_id": np.repeat(["A", "B", "C", "D"], 3),
+                      "date": np.repeat(["2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04"], 3),
+                      "rpe": [6, 7, 8] * 4,
+                      "f": [0.0, 0.1, -0.1, 0.2, -0.1, 0.0, -0.1, 0.2, -0.2, 3.0, 0.0, -3.0]})
+    det = fr.day_detail(a, "f")
+    assert det["r_within"] < -0.5
+    assert det["weakest_day"] == "2026-10-04"                     # 強く下がる日（D）を抜くと関係が弱くなる
+    assert det["weakest_r"] == pytest.approx(det["drop_max"])
+
+
+def test_feature_vs_rpe_runs_end_to_end(tmp_path):
+    """合成データで最後まで回る。CSV に無い特徴は飛ばして知らせる。同じ乱数の種なら同じ数字が出る"""
+    import feature_vs_rpe as fr
+    df = synthetic_features()
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+    out = tmp_path / "feature_vs_rpe.csv"
+    run = lambda: subprocess.run([sys.executable, str(SCRIPT_DIR / "feature_vs_rpe.py"), "--input", str(csv),   # noqa: E731
+                                  "--out", str(out), "--n-boot", "50"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = run()
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    res = pd.read_csv(out)
+    present = [f for f in fr.FEATURES if f in df.columns]
+    assert list(res["feature"]) == present and len(present) < len(fr.FEATURES)
+    assert "CSV に無いので飛ばした特徴" in r.stdout
+    assert {"group", "name", "n", "r_within", "r_within_lo", "r_within_hi", "r_partial", "r_partial_lo",
+            "r_partial_hi", "d_mae", "d_mae_lo", "d_mae_hi", "days_better", "days_worse"} <= set(res.columns)
+    first = out.read_bytes()
+    assert run().returncode == 0 and out.read_bytes() == first
