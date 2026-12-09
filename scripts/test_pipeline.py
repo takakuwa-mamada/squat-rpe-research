@@ -746,10 +746,12 @@ def test_train_runs_end_to_end(tmp_path):
     assert "prev_e1rm" not in set(pred[pred["scheme"] == "B_loso"]["condition"]) | set(curves["condition"])
     assert not (out / "prev_e1rm__epley.pkl").exists()                                      # 学習しないので保存しない
     pc = pd.read_csv(out / "plan_comparisons.csv")
-    assert list(pc[pc["scheme"] == "T_timeseries"]["comparison"]) == ["V − P", "V − M", "V − C", "F − V", "I − V"]
+    assert list(pc[pc["scheme"] == "T_timeseries"]["comparison"]) == ["I − V", "V − M", "V − C", "F − V", "V − P"]
     assert (pc["wins"] + pc["losses"] + pc["ties"] == pc["n_units"]).all()
     assert {"wins", "losses", "ties"} <= set(dci.columns)
     assert "## 分析計画の比べ方" in report and "## T. 時系列に沿った評価" in report
+    # 主な問いは I − V（分析計画 §1。2026-12-09 に V − P から入れ替えた）。表の印も I − V に付ける
+    assert "I − V（主な問い）" in report and "V − P（主な問い）" not in report
 
 
 def test_train_mean_baseline_predicts_training_mean():
@@ -1014,7 +1016,7 @@ def plan_pred(scheme, cond, model, error, train_set="rpe>=5") -> pd.DataFrame:
 
 
 def test_plan_table_uses_the_models_fixed_in_the_plan():
-    """分析計画の比べ方（§1・§5）: 主な問い V − P と副の問い（V − M・V − C・F − V・I − V）を、時系列に沿った評価（主）と
+    """分析計画の比べ方（§1・§5）: 主な問い I − V と副の問い（V − M・V − C・F − V・V − P）を、時系列に沿った評価（主）と
     日を 1 つずつ外す評価（副）の順に出す。モデルは計画で決めたもの（C は線形回帰、F はリッジ。もっと当たる hgb・rf が
     あっても選び直さない）。汎用の評価（B）と主結果でない学習の範囲は入れない"""
     import train_rpe_model as trm
@@ -1028,8 +1030,9 @@ def test_plan_table_uses_the_models_fixed_in_the_plan():
     assert list(t["scheme"].unique()) == ["T_timeseries", "A_within"]
     for sch in ("T_timeseries", "A_within"):
         r = t[t["scheme"] == sch]
-        assert list(r["comparison"]) == ["V − P", "V − M", "V − C", "F − V", "I − V"]
-        assert np.allclose(r["diff"], [-0.5, -0.7, -1.0, 0.1, -0.1])
+        assert list(r["comparison"]) == ["I − V", "V − M", "V − C", "F − V", "V − P"]
+        assert np.allclose(r["diff"], [-0.1, -0.7, -1.0, 0.1, -0.5])
+    assert trm.PLAN_MAIN == "I − V"                       # 主な問い = PLAN_PAIRS の最初（2026-12-09）
     vp = t[(t["scheme"] == "T_timeseries") & (t["comparison"] == "V − P")].iloc[0]
     assert (vp["wins"], vp["losses"], vp["ties"], vp["n_units"], vp["n"]) == (4, 0, 0, 4, 8)
     assert (vp["model"], vp["ref_condition"], vp["ref_model"]) == ("linear", "prev_e1rm", "epley")
@@ -1068,7 +1071,11 @@ def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     assert f"scikit-learn {sklearn.__version__}" in report and f"numpy {np.__version__}" in report
     assert "判定しない（比べた日が" in report and "確証的分析の結論ではない" in report
     pc = pd.read_csv(out / "plan_comparisons.csv").fillna("")
-    assert pc[pc["scheme"] == "T_timeseries"].set_index("comparison").loc["V − P", "judgment"].startswith("判定しない")
+    j = pc[pc["scheme"] == "T_timeseries"].set_index("comparison")["judgment"]
+    assert j["I − V"].startswith("判定しない") and j["V − P"].startswith("判定しない")
+    # 判定は主な問い（I − V）を先に出す（2026-12-09）
+    assert "主な問い（I − V" in report and "副の問い 4（V − P）" in report
+    assert report.index("主な問い（I − V") < report.index("副の問い 4（V − P）")
     a5 = pred[(pred["scheme"] == "A_within") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
     other = df[(df["date"] <= "2026-10-08") & (df["session_id"] != "SES005")]          # 10/09〜10/12 は入れない
     assert len(a5) == 7 and np.allclose(a5["pred"], other["rpe"].mean())
@@ -2337,10 +2344,11 @@ def test_feature_vs_rpe_runs_end_to_end(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 分析計画 §5 の判定（2026-12-04。副の問い 4 の幅 0.25 を足した）と §12 の 3（確かめの結果を出すコマンド）
+# 分析計画 §5 の判定（2026-12-04。副の問い 4 の幅 0.25 を足した。2026-12-09 に主な問いを I − V に入れ替えた）と
+# §12 の 3（確かめの結果を出すコマンド）
 # ---------------------------------------------------------------------------
 def test_plan_judgment_follows_the_rules_in_the_plan():
-    """分析計画 §5 の判定: 主な問い（V − P）は区間と 0、副の問い 4（I − V）は区間の両端が ±0.25 の中か。
+    """分析計画 §5 の判定: 主な問い（I − V）は区間の両端が ±0.25 の中か、副の問い 4（V − P）は区間と 0（決まりは 2026-12-09 の入れ替えで変えていない）。
     区間の端は丸める前の値で見る（§8 の診断の上の端 +0.0019 は 0 をまたぐ。I − V の端がちょうど 0.25 なら中に入らない）。
     比べた日が 5 日未満なら判定しない。ほかの副の問いは判定しない（空の文字列）"""
     import train_rpe_model as trm
@@ -2359,7 +2367,7 @@ def test_plan_judgment_follows_the_rules_in_the_plan():
 
 
 def test_plan_table_judges_only_in_the_main_evaluation():
-    """判定（§5）は時系列に沿った評価（主）の V − P と I − V だけに付け、日を 1 つずつ外す評価（副）とほかの組には付けない。
+    """判定（§5）は時系列に沿った評価（主）の I − V と V − P だけに付け、日を 1 つずつ外す評価（副）とほかの組には付けない。
     6 日 × 2 セットで、誤差は V 0.5・P 1.0・I 0.4（どの日も同じ）→ V − P −0.5（区間もすべて −0.5）、I − V −0.1。
     4 日だけなら判定しない"""
     import train_rpe_model as trm
@@ -2384,20 +2392,21 @@ def test_plan_table_judges_only_in_the_main_evaluation():
 
 
 def test_plan_judgment_lines_say_whether_the_days_are_for_confirmation():
-    """report.md の判定（§5）: 主な問いと副の問い 4 の判定の文に、差と区間（丸めで 0 をまたぐかが見えなくならないよう小数第 3 位まで）と
-    比べた日の数を添える。点数を付けた日に、確かめに使う日（2026-11-30 以降に測った日）より前の日が入っていれば、
+    """report.md の判定（§5）: 主な問い（I − V）と副の問い 4（V − P）の判定の文に、差と区間（丸めで 0 をまたぐかが見えなくならないよう
+    小数第 3 位まで）と比べた日の数を添える。主な問いを先に出す（2026-12-09）。点数を付けた日に、確かめに使う日（2026-11-30 以降に測った日）より前の日が入っていれば、
     確証的分析の結論ではないと書く"""
     import train_rpe_model as trm
     tab = pd.DataFrame([
-        dict(scheme="T_timeseries", comparison="V − P", diff=-0.407, ci_low=-1.055, ci_high=0.0019, n_units=8,
-             judgment="区別がつかない"),
         dict(scheme="T_timeseries", comparison="I − V", diff=-0.01, ci_low=-0.11, ci_high=0.10, n_units=9,
              judgment="IMU と同じくらい当たる"),
+        dict(scheme="T_timeseries", comparison="V − P", diff=-0.407, ci_low=-1.055, ci_high=0.0019, n_units=8,
+             judgment="区別がつかない"),
         dict(scheme="A_within", comparison="V − P", diff=-0.3, ci_low=-0.6, ci_high=-0.1, n_units=9, judgment="")])
     lines = "\n".join(trm.plan_judgment_lines(tab, confirm_only=True))
-    assert "主な問い（V − P）: **区別がつかない**" in lines
+    assert "主な問い（I − V。区間の両端が ±0.25 の中なら「同じくらい」）: **IMU と同じくらい当たる**" in lines
+    assert "副の問い 4（V − P）: **区別がつかない**" in lines
+    assert lines.index("主な問い") < lines.index("副の問い 4")
     assert "-1.055〜+0.002" in lines and "比べた日 8 日" in lines
-    assert "副の問い 4（I − V" in lines and "**IMU と同じくらい当たる**" in lines
     assert "確証的分析の結論ではない" not in lines
     assert "確証的分析の結論ではない" in "\n".join(trm.plan_judgment_lines(tab, confirm_only=False))
     days = pd.DataFrame({"date": ["2026-11-29", "2026-12-02", "2026-12-05"], "scored": [False, True, True]})

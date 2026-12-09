@@ -61,10 +61,10 @@
    （T では、点数を付ける日より前の日だけ）。--score-to より後に測った日は読み込んだところで外し、
    どの評価の学習にも、保存するモデルにも使わない（いつ回しても、締めの日までのデータで同じ数字が出るように。
    2026-12-01 ユーザー「後の日を外す」）。指定しなければ全部の日
- 分析計画の判定（docs/分析計画.md §5。2026-12-04）:
-   時系列に沿った評価で、主な問い V − P は 95 % 信頼区間と 0（すべて下 →「V の方が当たる」、すべて上 →「P の方が当たる」、
-   またぐ →「区別がつかない」）、副の問い 4 の I − V は区間の両端が ±0.25（PLAN_EQUIV_MARGIN）の中なら「IMU と同じくらい当たる」、
-   そうでなければ「IMU と同じくらいとは言えない」。区間の端は丸める前の値で見る。比べた日が 5 日（PLAN_MIN_DAYS）未満なら判定しない。
+ 分析計画の判定（docs/分析計画.md §5。2026-12-04。主な問いは 2026-12-09 に V − P から I − V に入れ替えた。決まりは変えていない）:
+   時系列に沿った評価で、主な問い I − V は区間の両端が ±0.25（PLAN_EQUIV_MARGIN）の中なら「IMU と同じくらい当たる」、
+   そうでなければ「IMU と同じくらいとは言えない」。副の問い 4 の V − P は 95 % 信頼区間と 0（すべて下 →「V の方が当たる」、
+   すべて上 →「P の方が当たる」、またぐ →「区別がつかない」）。区間の端は丸める前の値で見る。比べた日が 5 日（PLAN_MIN_DAYS）未満なら判定しない。
    点数を付けた日に 2026-11-30（PLAN_CONFIRM_FIRST_DAY。確かめに使う日の始まり）より前の日が入っていれば、
    report.md に「確証的分析の結論ではない」と書く
 
@@ -80,9 +80,9 @@
    mae_diff_ci.csv    条件どうしの MAE の差（すべての組。同じセットの予測どうしで比べる）と 95 % 信頼区間。
                       日ごとの勝ち負け（wins / losses / ties = その日の MAE が左の条件の方が小さい・大きい・同じ日の数）と
                       そのセットの ±1 以内率（hit10 / ref_hit10）も（2026-12-01）
-   plan_comparisons.csv  分析計画の比べ方（主な問い V − P と副の問い。T と A。計画で決めたモデルどうし）の差・95 % 信頼区間・
+   plan_comparisons.csv  分析計画の比べ方（主な問い I − V と副の問い。T と A。計画で決めたモデルどうし）の差・95 % 信頼区間・
                       各 MAE・±1 以内・日ごとの勝ち負け（2026-12-01。report.md の「分析計画の比べ方」）。
-                      judgment = 分析計画 §5 の判定（時系列に沿った評価の V − P と I − V だけ。2026-12-04）
+                      judgment = 分析計画 §5 の判定（時系列に沿った評価の I − V と V − P だけ。2026-12-04）
    fig_*.png          比較の棒グラフ、学習曲線、散布図、特徴量重要度
    <条件>__<モデル>.pkl, best.pkl   主結果の学習の範囲のセット全部で学習し直したモデル（predict_rpe.py 用。
                                     train_min_rpe = 学習に使った RPE の下限、pred_range = 予測を収める範囲、を持つ）
@@ -177,9 +177,10 @@ P_RANGE = (5.0, 10.0)                  # P の予測を収める範囲
 # 分析計画（docs/分析計画.md。2026-11-29 確定）の当て方: 記号 → (条件, モデル)。モデルは後から選ばない（§3）
 PLAN_METHODS = {"V": ("video_lrv", "linear"), "P": (PREV_COND, "epley"), "M": (BASELINE_COND, "mean"),
                 "C": ("context", "linear"), "F": ("video_all", "ridge"), "I": ("imu_lrv", "linear")}
-PLAN_PAIRS = [("V", "P"), ("V", "M"), ("V", "C"), ("F", "V"), ("I", "V")]   # 主な問い（V − P）と副の問い 1〜4（§1）
+PLAN_PAIRS = [("I", "V"), ("V", "M"), ("V", "C"), ("F", "V"), ("V", "P")]   # 最初が主な問い（I − V）、続いて副の問い 1〜4（§1）
+PLAN_MAIN = " − ".join(PLAN_PAIRS[0])   # 主な問い（"I − V"。2026-12-09 に V − P から入れ替えた。ユーザー「直す」）
 PLAN_SCHEMES = ["T_timeseries", "A_within"]   # 主 = 時系列に沿った評価、副 = 日を 1 つずつ外す評価（§4）
-PLAN_EQUIV_MARGIN = 0.25    # 副の問い 4（I − V）で「IMU と同じくらい当たる」と言う幅（§5。2026-12-04 ユーザー「0.25で進めて」）
+PLAN_EQUIV_MARGIN = 0.25    # 主な問い（I − V）で「IMU と同じくらい当たる」と言う幅（§5。2026-12-04 ユーザー「0.25で進めて」）
 PLAN_MIN_DAYS = 5           # 判定に要る、比べた日（両方で予測できた、点数を付けるセットがある日）の最低の数（§5）
 PLAN_CONFIRM_FIRST_DAY = "2026-11-30"   # 確かめに使う日の始まり（§0。この日以降に測った S001 の日）
 
@@ -622,9 +623,9 @@ def ci_tables(pred: pd.DataFrame, res_main: pd.DataFrame, train_set: str, eval_s
 
 
 def plan_judgment(comparison: str, lo, hi, n_days) -> str:
-    """分析計画 §5 の判定の文（主な問い V − P と、副の問い 4 の I − V だけ。ほかの組は ""）。
-    V − P: 95 % 信頼区間がすべて 0 より下なら「V の方が当たる」、すべて上なら「P の方が当たる」、またげば「区別がつかない」。
+    """分析計画 §5 の判定の文（主な問い I − V と、副の問い 4 の V − P だけ。ほかの組は ""）。
     I − V: 区間の両端が ±PLAN_EQUIV_MARGIN の中（端ちょうどは入らない）なら「IMU と同じくらい当たる」。
+    V − P: 95 % 信頼区間がすべて 0 より下なら「V の方が当たる」、すべて上なら「P の方が当たる」、またげば「区別がつかない」。
     区間の端は丸める前の値で見る。比べた日が PLAN_MIN_DAYS 未満なら判定しない（選び直す日が少なすぎる）"""
     if comparison not in ("V − P", "I − V"):
         return ""
@@ -641,9 +642,9 @@ def plan_judgment(comparison: str, lo, hi, n_days) -> str:
 def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_boot: int = 5000,
                seed: int = 0) -> pd.DataFrame:
     """分析計画の比べ方（§1・§5。2026-12-01）: 時系列に沿った評価（主）・日を 1 つずつ外す評価（副）の順に、
-    主な問い V − P と副の問い（V − M・V − C・F − V・I − V）の差・95 % 信頼区間・各 MAE・±1 以内・日ごとの勝ち負け。
+    主な問い I − V と副の問い（V − M・V − C・F − V・V − P）の差・95 % 信頼区間・各 MAE・±1 以内・日ごとの勝ち負け。
     モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。学習の範囲は train_set、点数は eval_min 以上の RPE。
-    judgment = §5 の判定（時系列に沿った評価の V − P と I − V だけ。日を 1 つずつ外す評価とほかの組は ""。2026-12-04）"""
+    judgment = §5 の判定（時系列に沿った評価の I − V と V − P だけ。日を 1 つずつ外す評価とほかの組は ""。2026-12-04）"""
     rows = []
     for sch in PLAN_SCHEMES:
         p = pred[(pred["scheme"] == sch) & (pred["train_set"] == train_set)]
@@ -664,14 +665,14 @@ def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_bo
 
 
 def plan_judgment_lines(plan_tab: pd.DataFrame, confirm_only: bool) -> list:
-    """report.md の「分析計画の比べ方」に出す判定（§5。時系列に沿った評価の V − P と I − V）の行。
+    """report.md の「分析計画の比べ方」に出す判定（§5。時系列に沿った評価の I − V と V − P）の行。plan_table の並びのまま（主な問いが先）。
     差と区間は小数第 3 位まで出す（第 2 位に丸めると、上の端 +0.002 が +0.00 になり、0 をまたぐかが見えなくなる）。
     confirm_only が偽（点数を付けた日に、確かめに使う日より前の日が入っている）なら、確証的分析の結論ではないと書く"""
     r = plan_tab[(plan_tab["scheme"] == PLAN_SCHEMES[0]) & (plan_tab["judgment"].fillna("") != "")]
     if r.empty:
         return []
-    names = {"V − P": "主な問い（V − P）",
-             "I − V": f"副の問い 4（I − V。区間の両端が ±{PLAN_EQUIV_MARGIN:g} の中なら「同じくらい」）"}
+    names = {"I − V": f"主な問い（I − V。区間の両端が ±{PLAN_EQUIV_MARGIN:g} の中なら「同じくらい」）",
+             "V − P": "副の問い 4（V − P）"}
     lines = ["### 判定（`docs/分析計画.md` §5。時系列に沿った評価で）", ""]
     for x in r.itertuples():
         ci = ("区間なし" if pd.isna(x.ci_low) or pd.isna(x.ci_high)
@@ -1166,9 +1167,9 @@ def main():
     # 分析計画の比べ方（docs/分析計画.md §1・§5。計画で決めたモデルどうし。2026-12-01）
     if not plan_tab.empty:
         lines += [f"## 分析計画の比べ方（`docs/分析計画.md` §1・§5）{eval_note}", "",
-                  "当て方: V = 動画の最後のレップの速度（線形回帰）、P = 前回の申告から 1RM を出して当てる（学習しない）、"
-                  "M = 平均を答えるだけ、C = %1RM と回数（線形回帰）、F = 動画の特徴すべて（リッジ）、"
-                  "I = IMU の最後のレップの速度（線形回帰）。モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。", "",
+                  "当て方: V = 動画の最後のレップの速度（線形回帰）、I = IMU の最後のレップの速度（線形回帰）、"
+                  "P = 前回の申告から 1RM を出して当てる（学習しない）、M = 平均を答えるだけ、C = %1RM と回数（線形回帰）、"
+                  "F = 動画の特徴すべて（リッジ）。モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。", "",
                   "差は「左 − 右」の MAE（マイナスなら左の方が当たる）。両方で予測したセットだけを、同じセットの予測どうしで比べる。"
                   f"区間は日を単位にしたブートストラップ（{args.n_boot} 回、乱数の種 {args.seed}）。"
                   "「区間と 0」は丸める前の区間の端で見た（値は `plan_comparisons.csv`）。"
@@ -1179,7 +1180,7 @@ def main():
             if r.empty:
                 continue
             tab = pd.DataFrame({
-                "比べ方": [c + ("（主な問い）" if c == "V − P" else "") for c in r["comparison"]],
+                "比べ方": [c + ("（主な問い）" if c == PLAN_MAIN else "") for c in r["comparison"]],
                 "セット": r["n"].to_numpy(), "日": r["n_units"].to_numpy(),
                 "差（95 % 信頼区間）": [fmt_ci(*v, signed=True) for v in zip(r["diff"], r["ci_low"], r["ci_high"])],
                 "区間と 0": [ci_vs_zero(lo, hi) for lo, hi in zip(r["ci_low"], r["ci_high"])],
