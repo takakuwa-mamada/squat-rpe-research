@@ -65,8 +65,10 @@
    時系列に沿った評価で、主な問い I − V は区間の両端が ±0.25（PLAN_EQUIV_MARGIN）の中なら「IMU と同じくらい当たる」、
    そうでなければ「IMU と同じくらいとは言えない」。副の問い 4 の V − P は 95 % 信頼区間と 0（すべて下 →「V の方が当たる」、
    すべて上 →「P の方が当たる」、またぐ →「区別がつかない」）。区間の端は丸める前の値で見る。比べた日が 5 日（PLAN_MIN_DAYS）未満なら判定しない。
-   点数を付けた日に 2026-11-30（PLAN_CONFIRM_FIRST_DAY。確かめに使う日の始まり）より前の日が入っていれば、
-   report.md に「確証的分析の結論ではない」と書く
+   点数を付けた S001 の日に 2026-11-30（PLAN_CONFIRM_FIRST_DAY。確かめに使う日の始まり）より前の日が入っていれば、
+   report.md に「確証的分析の結論ではない」と書く。
+   判定に使うのは S001（PLAN_SUBJECT）のセットだけ（計画 §2「RPE を当てる評価は S001 だけ」。協力者の日は、
+   ほかの表には出るが判定の表には混ぜない。2026-12-10）
 
  出力: models/<日時>/
    report.md          結果のまとめ（表・図へのリンク・データの内訳・外したセット・学習データの範囲の比較）。
@@ -80,12 +82,14 @@
    mae_diff_ci.csv    条件どうしの MAE の差（すべての組。同じセットの予測どうしで比べる）と 95 % 信頼区間。
                       日ごとの勝ち負け（wins / losses / ties = その日の MAE が左の条件の方が小さい・大きい・同じ日の数）と
                       そのセットの ±1 以内率（hit10 / ref_hit10）も（2026-12-01）
-   plan_comparisons.csv  分析計画の比べ方（主な問い I − V と副の問い。T と A。計画で決めたモデルどうし）の差・95 % 信頼区間・
+   plan_comparisons.csv  分析計画の比べ方（主な問い I − V と副の問い。T と A。S001 だけ。計画で決めたモデルどうし）の差・95 % 信頼区間・
                       各 MAE・±1 以内・日ごとの勝ち負け（2026-12-01。report.md の「分析計画の比べ方」）。
                       judgment = 分析計画 §5 の判定（時系列に沿った評価の I − V と V − P だけ。2026-12-04）
    fig_*.png          比較の棒グラフ、学習曲線、散布図、特徴量重要度
    <条件>__<モデル>.pkl, best.pkl   主結果の学習の範囲のセット全部で学習し直したモデル（predict_rpe.py 用。
-                                    train_min_rpe = 学習に使った RPE の下限、pred_range = 予測を収める範囲、を持つ）
+                                    train_min_rpe = 学習に使った RPE の下限、pred_range = 予測を収める範囲、を持つ）。
+                                    best.pkl = 本人専用の評価（A）でいちばん MAE が小さい条件・モデル（A が無ければ汎用の評価 B。
+                                    2026-12-10 に A を先にした。散布図 fig_scatter_best.png と特徴量重要度も同じ評価で作る）
 
  使い方:
    python scripts\\train_rpe_model.py
@@ -183,6 +187,12 @@ PLAN_SCHEMES = ["T_timeseries", "A_within"]   # 主 = 時系列に沿った評�
 PLAN_EQUIV_MARGIN = 0.25    # 主な問い（I − V）で「IMU と同じくらい当たる」と言う幅（§5。2026-12-04 ユーザー「0.25で進めて」）
 PLAN_MIN_DAYS = 5           # 判定に要る、比べた日（両方で予測できた、点数を付けるセットがある日）の最低の数（§5）
 PLAN_CONFIRM_FIRST_DAY = "2026-11-30"   # 確かめに使う日の始まり（§0。この日以降に測った S001 の日）
+PLAN_SUBJECT = "S001"       # 判定の表に使う人（§2「RPE を当てる評価は S001 だけ」）。協力者の日は混ぜない（2026-12-10）
+
+# いちばん良いモデル（best.pkl・散布図）と特徴量重要度を、どの評価の成績で選ぶか（前ほど優先。selection_scheme）。
+# 本人専用（A）を先にする（2026-12-10、ユーザー「直す」）。それまでは汎用（B）があれば B だった。S003 を入れて被験者が 3 人になると
+# B が動き、B で本人を当てるモデルの学習が協力者の 6 セットだけになった（IMU の条件は IMU のある人が 2 人なので B に出ず、候補から外れる）
+SELECT_SCHEMES = ["A_within", "B_loso"]
 
 # report.md の「条件の説明」に出す文（スクリプトの中の名前を説明なしで使わないため）
 COND_DESC = {
@@ -482,6 +492,12 @@ def curve_model(models: list) -> str:
     return models[0]
 
 
+def selection_scheme(available) -> str | None:
+    """いちばん良いモデル（best.pkl・散布図）と特徴量重要度に使う評価方式: SELECT_SCHEMES の順で、結果があるもの。無ければ None"""
+    have = set(available)
+    return next((s for s in SELECT_SCHEMES if s in have), None)
+
+
 def scheme_curves(df, conds, train_sets, eval_sets, kmax, log):
     """C. 汎用＋本人 k セッション / D. 本人だけの学習曲線（各条件の代表モデル curve_model で、学習・評価の範囲ごと）"""
     rows = []
@@ -644,8 +660,10 @@ def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_bo
     """分析計画の比べ方（§1・§5。2026-12-01）: 時系列に沿った評価（主）・日を 1 つずつ外す評価（副）の順に、
     主な問い I − V と副の問い（V − M・V − C・F − V・V − P）の差・95 % 信頼区間・各 MAE・±1 以内・日ごとの勝ち負け。
     モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。学習の範囲は train_set、点数は eval_min 以上の RPE。
+    使うのは S001（PLAN_SUBJECT）のセットだけ（§2。協力者の日が予測にあっても混ぜない。2026-12-10）。
     judgment = §5 の判定（時系列に沿った評価の I − V と V − P だけ。日を 1 つずつ外す評価とほかの組は ""。2026-12-04）"""
     rows = []
+    pred = pred[pred["subject_id"] == PLAN_SUBJECT]       # §2: RPE を当てる評価は S001 だけ（2026-12-10）
     for sch in PLAN_SCHEMES:
         p = pred[(pred["scheme"] == sch) & (pred["train_set"] == train_set)]
         if eval_min is not None:
@@ -667,7 +685,7 @@ def plan_table(pred: pd.DataFrame, train_set: str, eval_set: str, eval_min, n_bo
 def plan_judgment_lines(plan_tab: pd.DataFrame, confirm_only: bool) -> list:
     """report.md の「分析計画の比べ方」に出す判定（§5。時系列に沿った評価の I − V と V − P）の行。plan_table の並びのまま（主な問いが先）。
     差と区間は小数第 3 位まで出す（第 2 位に丸めると、上の端 +0.002 が +0.00 になり、0 をまたぐかが見えなくなる）。
-    confirm_only が偽（点数を付けた日に、確かめに使う日より前の日が入っている）なら、確証的分析の結論ではないと書く"""
+    confirm_only が偽（点数を付けた S001 の日に、確かめに使う日より前の日が入っている）なら、確証的分析の結論ではないと書く"""
     r = plan_tab[(plan_tab["scheme"] == PLAN_SCHEMES[0]) & (plan_tab["judgment"].fillna("") != "")]
     if r.empty:
         return []
@@ -680,17 +698,18 @@ def plan_judgment_lines(plan_tab: pd.DataFrame, confirm_only: bool) -> list:
         lines.append(f"- {names[x.comparison]}: **{x.judgment}**（差 {x.diff:+.3f}、{ci}、比べた日 {int(x.n_units)} 日）")
     lines.append("")
     if confirm_only:
-        lines.append(f"点数を付けた日は、すべて確かめに使う日（{PLAN_CONFIRM_FIRST_DAY} 以降に測った日。計画 §0）。")
+        lines.append(f"点数を付けた {PLAN_SUBJECT} の日は、すべて確かめに使う日（{PLAN_CONFIRM_FIRST_DAY} 以降に測った日。計画 §0）。")
     else:
-        lines.append(f"点数を付けた日に、確かめに使う日（{PLAN_CONFIRM_FIRST_DAY} 以降に測った日。計画 §0）より前の日が"
+        lines.append(f"点数を付けた {PLAN_SUBJECT} の日に、確かめに使う日（{PLAN_CONFIRM_FIRST_DAY} 以降に測った日。計画 §0）より前の日が"
                      "入っているので、これは確証的分析の結論ではない（計画の決まりを当てはめただけ）。")
     return lines + [""]
 
 
 def scored_days_are_confirmatory(df: pd.DataFrame) -> bool:
-    """点数を付けた日（列 scored）がすべて、確かめに使う日（PLAN_CONFIRM_FIRST_DAY 以降に測った日。分析計画 §0）か。
-    点数を付けた日が無い・日付が無いときは偽"""
-    d = df.loc[df["scored"].astype(bool), "date"].fillna("").astype(str)
+    """S001 の点数を付けた日（列 scored）がすべて、確かめに使う日（PLAN_CONFIRM_FIRST_DAY 以降に測った日。分析計画 §0）か。
+    見るのは S001（PLAN_SUBJECT）の日だけ（判定の表と同じ。協力者の日は見ない。2026-12-10）。
+    S001 の点数を付けた日が無い・日付が無いときは偽"""
+    d = df.loc[(df["subject_id"] == PLAN_SUBJECT) & df["scored"].astype(bool), "date"].fillna("").astype(str)
     return bool(len(d)) and bool((d >= PLAN_CONFIRM_FIRST_DAY).all())
 
 
@@ -1078,7 +1097,7 @@ def main():
         if f := fig_curve(curves_main, "C_general_plus_k", out_dir / "fig_curve_general_plus_k.png",
                           "C. 汎用モデル ＋ 本人 k セッション" + eval_note):
             figs["C"] = f
-    primary = "B_loso" if (not res_main.empty and (res_main["scheme"] == "B_loso").any()) else "A_within"
+    primary = selection_scheme(res_main["scheme"]) if not res_main.empty else None
     best_row = None
     no_fit = [c for c, v in conds.items() if v.get("no_training")]   # 学習しない P は保存できないので候補にしない
     cand = (res_main[(res_main["scheme"] == primary) & (res_main["condition"] != BASELINE_COND)
@@ -1092,12 +1111,12 @@ def main():
             bp = bp[bp["rpe"] >= eval_sets[main_eval]]
         figs["scatter"] = fig_scatter(bp, out_dir / "fig_scatter_best.png",
                                       f"{titles[primary]}{fig_note}\n{best_row['condition']} ({best_row['model']})")
-    # 特徴量重要度: 汎用評価があればそれで、無ければ（IMU は本人だけなど）本人専用の評価で
+    # 特徴量重要度: いちばん良いモデルと同じく、本人専用の評価（A）があればそれで、無ければ汎用の評価（B）で（selection_scheme。2026-12-10）
     for cname in ["video_all", "imu+video"]:
         if cname not in conds or res.empty:
             continue
         done = set(res[res["condition"] == cname]["scheme"])
-        sch = "B_loso" if "B_loso" in done else ("A_within" if "A_within" in done else None)
+        sch = selection_scheme(done)
         if sch is None:
             continue
         imp = importance_on_folds(df, conds[cname], sch, args.min_sessions, main_tmin)
@@ -1169,7 +1188,8 @@ def main():
         lines += [f"## 分析計画の比べ方（`docs/分析計画.md` §1・§5）{eval_note}", "",
                   "当て方: V = 動画の最後のレップの速度（線形回帰）、I = IMU の最後のレップの速度（線形回帰）、"
                   "P = 前回の申告から 1RM を出して当てる（学習しない）、M = 平均を答えるだけ、C = %1RM と回数（線形回帰）、"
-                  "F = 動画の特徴すべて（リッジ）。モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。", "",
+                  "F = 動画の特徴すべて（リッジ）。モデルは計画で決めたもの（いちばん良いモデルを選び直さない）。"
+                  f"比べるのは {PLAN_SUBJECT} のセットだけ（計画 §2。協力者のデータがあっても混ぜない）。", "",
                   "差は「左 − 右」の MAE（マイナスなら左の方が当たる）。両方で予測したセットだけを、同じセットの予測どうしで比べる。"
                   f"区間は日を単位にしたブートストラップ（{args.n_boot} 回、乱数の種 {args.seed}）。"
                   "「区間と 0」は丸める前の区間の端で見た（値は `plan_comparisons.csv`）。"
@@ -1244,7 +1264,10 @@ def main():
         if key in figs:
             lines += [t, "", curve_note, "", f"![]({figs[key]})", ""]
     if "scatter" in figs:
-        lines += ["## 最良モデルの予測", "", f"![]({figs['scatter']})", ""]
+        lines += ["## 最良モデルの予測", "",
+                  f"選んだ評価: {titles[primary]}。その成績で MAE がいちばん小さい条件とモデル（比べる基準と、学習しない P は除く）。"
+                  "汎用の評価（B）があっても、本人専用の評価（A）があれば A で選ぶ（2026-12-10）。",
+                  "", f"![]({figs['scatter']})", ""]
     for k in [k for k in figs if k.startswith("imp_")]:
         lines += [f"## 特徴量重要度（{k[4:]}）", "", f"![]({figs[k]})", ""]
     lines += ["## 注意", "",

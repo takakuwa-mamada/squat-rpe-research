@@ -784,6 +784,17 @@ def test_curve_model_avoids_hgb_on_small_training_sets():
     assert ridge[0] > ridge[1] + 1                                 # 速さの違いを拾う
 
 
+def test_selection_scheme_prefers_within_person():
+    """いちばん良いモデル（best.pkl・散布図）と特徴量重要度は、本人専用の評価（A）があれば A の成績で選ぶ。
+    汎用の評価（B）を先にしていたが、協力者が 1 日ずつのうちは、B で本人を当てるモデルの学習が他の人の数セットだけになり、
+    選ぶ意味がない（2026-12-10。S003 を入れて被験者が 3 人になり、B が動いて選び方が切り替わった）"""
+    import train_rpe_model as trm
+    assert trm.selection_scheme({"A_within", "B_loso", "T_timeseries"}) == "A_within"
+    assert trm.selection_scheme(["B_loso", "T_timeseries"]) == "B_loso"        # A が無ければ B
+    assert trm.selection_scheme({"T_timeseries"}) is None                      # 時系列だけのときは選ばない（今までどおり）
+    assert trm.selection_scheme([]) is None
+
+
 def test_train_compares_training_rpe_range(tmp_path):
     """RPE 5 未満の軽いセットがあると「全 RPE」と「RPE 5 以上だけ」の2通りで学習し、同じテストで比べる"""
     df = synthetic_features(seed=1)
@@ -825,9 +836,12 @@ def test_train_compares_training_rpe_range(tmp_path):
     import joblib
     import train_rpe_model as trm
     best = joblib.load(out / "best.pkl")
-    main = res[(res["scheme"] == "B_loso") & (res["train_set"] == "rpe>=5") & (res["eval_set"] == "rpe>=6")
-               & (res["condition"] != "mean_rpe")].sort_values("mae").iloc[0]
+    # いちばん良いモデルは、汎用の評価（B）があっても本人専用の評価（A）の成績で選ぶ（2026-12-10。それまでは B があれば B）。
+    # 比べる基準と、学習しない P は候補にしない。散布図の節にも、どの評価で選んだかを書く
+    main = res[(res["scheme"] == "A_within") & (res["train_set"] == "rpe>=5") & (res["eval_set"] == "rpe>=6")
+               & ~res["condition"].isin(["mean_rpe", "prev_e1rm"])].sort_values("mae").iloc[0]
     assert (best["condition"], best["model_name"]) == (main["condition"], main["model"])
+    assert "A. 本人専用" in report.split("## 最良モデルの予測")[1].split("\n## ")[0]
     # 保存するモデルも RPE 5 以上のセットだけで学習し、5 未満は予測しない
     assert best["train_min_rpe"] == 5.0 and best["pred_range"] == [5.0, 10.0]
     full = trm.mark_unusable(pd.read_csv(csv))
@@ -2409,11 +2423,50 @@ def test_plan_judgment_lines_say_whether_the_days_are_for_confirmation():
     assert "-1.055〜+0.002" in lines and "比べた日 8 日" in lines
     assert "確証的分析の結論ではない" not in lines
     assert "確証的分析の結論ではない" in "\n".join(trm.plan_judgment_lines(tab, confirm_only=False))
-    days = pd.DataFrame({"date": ["2026-11-29", "2026-12-02", "2026-12-05"], "scored": [False, True, True]})
+    days = pd.DataFrame({"subject_id": ["S001"] * 3, "date": ["2026-11-29", "2026-12-02", "2026-12-05"],
+                         "scored": [False, True, True]})
     assert trm.scored_days_are_confirmatory(days)
     assert not trm.scored_days_are_confirmatory(days.assign(scored=True))      # 11/29（探索的分析の日）が入る
     assert not trm.scored_days_are_confirmatory(days.assign(scored=False))     # 点数を付けた日が無い
     assert not trm.scored_days_are_confirmatory(days.assign(date=["", "", ""], scored=True))   # 日付が無い
+
+
+def test_plan_table_counts_only_s001():
+    """分析計画の比べ方（§1・§5）に使うのは S001 のセットだけ（計画 §2「RPE を当てる評価は S001 だけ」。2026-12-10。
+    協力者から動画が届き始めたため）。協力者（動画だけ）の日が 2 日以上あると、時系列に沿った評価と日を 1 つずつ外す評価は
+    その人にも予測を出すが、判定の表には入れない。S001 は 4 日 × 2 セット（誤差 V 0.5・P 1.0・M 1.2・C 1.5・F 0.6・I 0.4）、
+    S003 は 3 日 × 2 セット（IMU が無いので I は無い。誤差 V 2.0、ほかは 0）→ 差も日の数も、S001 だけのときと同じ"""
+    import train_rpe_model as trm
+    s001 = [("video_lrv", "linear", 0.5), ("prev_e1rm", "epley", 1.0), ("mean_rpe", "mean", 1.2),
+            ("context", "linear", 1.5), ("video_all", "ridge", 0.6), ("imu_lrv", "linear", 0.4)]
+    s003 = [("video_lrv", "linear", 2.0), ("prev_e1rm", "epley", 0.0), ("mean_rpe", "mean", 0.0),
+            ("context", "linear", 0.0), ("video_all", "ridge", 0.0)]
+
+    def collaborator(sch, cond, model, error):
+        p = boot_pred({f"SES{d:03d}": [error, error] for d in range(1, 4)}, cond)
+        return p.assign(subject_id="S003", fold="S003/" + p["session_id"], scheme=sch, model=model,
+                        train_set="rpe>=5")
+    schemes = ("T_timeseries", "A_within")
+    only = pd.concat([plan_pred(sch, c, m, e) for sch in schemes for c, m, e in s001])
+    mixed = pd.concat([only] + [collaborator(sch, c, m, e) for sch in schemes for c, m, e in s003])
+    cols = ["n", "n_units", "diff", "ci_low", "ci_high", "mae", "ref_mae", "wins", "losses", "ties"]
+    key = ["scheme", "comparison"]
+    t_only = trm.plan_table(only, "rpe>=5", "rpe>=6", 6.0, n_boot=200, seed=0).set_index(key)
+    t_mixed = trm.plan_table(mixed, "rpe>=5", "rpe>=6", 6.0, n_boot=200, seed=0).set_index(key)
+    pd.testing.assert_frame_equal(t_mixed[cols], t_only[cols])
+    assert (t_mixed["n_units"] == 4).all()                  # S003 の 3 日は数えない
+
+
+def test_confirmatory_check_looks_only_at_s001_days():
+    """「点数を付けた日がすべて確かめに使う日か」（計画 §0。report.md の判定に添える文）も S001 の日だけで見る（2026-12-10）。
+    協力者に 2026-11-30 より前の日があっても、S001 の点数を付けた日がすべて 11/30 以降なら確かめに使う日。
+    S001 に点数を付けた日が無ければ偽"""
+    import train_rpe_model as trm
+    days = pd.DataFrame({"subject_id": ["S001", "S001", "S003"],
+                         "date": ["2026-12-12", "2026-12-13", "2026-11-25"], "scored": [True, True, True]})
+    assert trm.scored_days_are_confirmatory(days)
+    assert not trm.scored_days_are_confirmatory(days.assign(subject_id="S001"))       # 11/25 が S001 の日なら探索的な日が入る
+    assert not trm.scored_days_are_confirmatory(days[days["subject_id"] == "S003"])    # S001 の点数を付けた日が無い
 
 
 def test_report_records_the_code_version_and_the_input_fingerprint(tmp_path):
