@@ -43,8 +43,8 @@
    python scripts\\compare_video_imu.py                  # 全被験者
    python scripts\\compare_video_imu.py --subject S001
    python scripts\\compare_video_imu.py --to 2027-01-10                                 # 中間審査の締めの日まで
-   python scripts\\compare_video_imu.py --subject S001 --from 2026-11-30 --to 2027-01-10 # 確かめに使う日だけ（分析計画 §6）
-   ※ --from / --to（その日を含む）で絞ったときは、出力の名前の後ろに人と日の範囲が付く（例: _S001_20261130-20270110）。
+   python scripts\\compare_video_imu.py --subject S001 --from 2026-12-14 --to 2027-01-10 # 確かめに使う日だけ（分析計画 §6・§12 の 3）
+   ※ --from / --to（その日を含む）で絞ったときは、出力の名前の後ろに人と日の範囲が付く（例: _S001_20261214-20270110）。
      全部の日の出力を上書きしないため（2026-12-04）
 
  依存: numpy pandas scipy matplotlib（extract_features.py・quality_checks.py を使う）
@@ -511,7 +511,7 @@ def select_rows(df: pd.DataFrame, subject=None, date_from=None, date_to=None) ->
 
 
 def out_suffix(subject=None, date_from=None, date_to=None) -> str:
-    """日で絞ったときの出力の名前の後ろ（例: _S001_20261130-20270110）。絞らなければ ""（今までと同じ名前）"""
+    """日で絞ったときの出力の名前の後ろ（例: _S001_20261214-20270110）。絞らなければ ""（今までと同じ名前）"""
     if not (date_from or date_to):
         return ""
     day = lambda d, alt: d.replace("-", "") if d else alt          # noqa: E731
@@ -532,7 +532,7 @@ def main():
     ap.add_argument("--subject", type=str, default=None, help="例: S001（省略時は全員）")
     ap.add_argument("--input", type=str, default=str(FEATURES_CSV))
     ap.add_argument("--from", dest="date_from", type=date_arg, default=None,
-                    help="この日から（YYYY-MM-DD、その日を含む。確かめに使う日だけの値は 2026-11-30。分析計画 §6）")
+                    help="この日から（YYYY-MM-DD、その日を含む。確かめに使う日だけの値は 2026-12-14。分析計画 §6・§12 の 3）")
     ap.add_argument("--to", dest="date_to", type=date_arg, default=None, help="この日まで（YYYY-MM-DD、その日を含む）")
     args = ap.parse_args()
     if args.date_from and args.date_to and args.date_from > args.date_to:
