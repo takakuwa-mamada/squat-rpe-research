@@ -24,3 +24,13 @@ data/*
 !data/README.txt
 outputs/
 models/
+
+# Local AI handoff, secrets, and source media
+/HANDOFF.md
+.env
+.env.*
+!.env.example
+!.env.template
+/data/raw/
+*.[mM][pP]4
+*.[mM][oO][vV]
