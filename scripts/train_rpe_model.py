@@ -72,6 +72,8 @@
    ほかの表（mae_ci.csv・mae_diff_ci.csv）の区間はブートストラップのまま（探索的分析）。
    点数を付けた S001 の日が、確かめに使う日（2026-12-14〜2027-01-10。PLAN_CONFIRM_FIRST_DAY・PLAN_CONFIRM_LAST_DAY。両端を含む）の
    すべてでなければ（範囲の外の日が入る、--score-from / --score-to がこの両端を含まない）、report.md に「確証的分析の結論ではない」と書く。
+   --score-from がこの範囲の中で --score-to を省いたときは、2027-01-10（PLAN_CONFIRM_LAST_DAY）で締める（付け忘れても 1/11 以降に
+   測った日を点数にも学習にも使わない。2026-12-15）。report.md の「点数を付けた日」の日の数は暦の日で数える（同じ日の 2 回目も 1 日）。
    判定に使うのは S001（PLAN_SUBJECT）のセットだけ（計画 §2「RPE を当てる評価は S001 だけ」。協力者の日は、
    ほかの表には出るが判定の表には混ぜない。2026-12-10）
 
@@ -1035,8 +1037,16 @@ def main():
     ap.add_argument("--score-from", type=date_arg, default=None,
                     help="点数を付ける日の始まり（YYYY-MM-DD、その日を含む。学習には前の日も使う）")
     ap.add_argument("--score-to", type=date_arg, default=None,
-                    help="点数を付ける日の終わり（YYYY-MM-DD、その日を含む。この日より後に測った日はどの評価にも使わない）")
+                    help="点数を付ける日の終わり（YYYY-MM-DD、その日を含む。この日より後に測った日はどの評価にも使わない。"
+                         f"省くと、--score-from が {PLAN_CONFIRM_FIRST_DAY}〜{PLAN_CONFIRM_LAST_DAY} の中なら {PLAN_CONFIRM_LAST_DAY} で締める）")
     args = ap.parse_args()
+    # 終わりの日を付け忘れても、確かめに使う日（§0）より後の日を本番の評価に混ぜない（2026-12-15）。
+    # 後の日まで点数を付けたいときは --score-to を書く（そのときは「確証的分析の結論ではない」と書かれる）
+    end_note = ""
+    if args.score_to is None and args.score_from and PLAN_CONFIRM_FIRST_DAY <= args.score_from <= PLAN_CONFIRM_LAST_DAY:
+        args.score_to = PLAN_CONFIRM_LAST_DAY
+        end_note = f"--score-to が無いので、確かめに使う日の終わり（{PLAN_CONFIRM_LAST_DAY}。計画 §0）で締めた。"
+        print(f"[点数] {end_note}")
     if args.score_from and args.score_to and args.score_from > args.score_to:
         sys.exit(f"[ERROR] --score-from（{args.score_from}）が --score-to（{args.score_to}）より後です")
 
@@ -1052,7 +1062,7 @@ def main():
     if args.score_to:
         late = df["date"] > args.score_to
         if late.any():
-            cut_note = (f"{args.score_to} より後に測った {df[late].groupby(['subject_id', 'session_id']).ngroups} 日・"
+            cut_note = (f"{args.score_to} より後に測った {df[late].groupby(['subject_id', 'date']).ngroups} 日・"
                         f"{int(late.sum())} セットは使わない（学習にも）。")
         df = df[~late].copy()
     if len(df) < 5:
@@ -1075,8 +1085,8 @@ def main():
     score_note = ""
     if args.score_from or args.score_to:
         sc = df[df["scored"]]
-        score_note = (f"点数を付けた日: {args.score_from or '最初'}〜{args.score_to or '最後'}（その日を含む。"
-                      f"{sc.groupby(['subject_id', 'session_id']).ngroups} 日・{len(sc)} セット）。"
+        score_note = (end_note + f"点数を付けた日: {args.score_from or '最初'}〜{args.score_to or '最後'}（その日を含む。"
+                      f"{sc.groupby(['subject_id', 'date']).ngroups} 日・{len(sc)} セット。同じ日の 2 回目の計測は同じ日に数える）。"
                       "学習には範囲より前の日も使う（時系列に沿った評価では、その日より前の日だけ）。" + cut_note)
         print(f"[点数] {score_note}")
 
