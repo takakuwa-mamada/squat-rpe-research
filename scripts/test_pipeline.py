@@ -1076,7 +1076,7 @@ def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
     assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-10-05", "rpe"].mean())
     # 分析計画 §12 の 3（2026-12-04）: report.md にコードの版・入力の SHA-256・引数と、§5 の判定を出す。点数を付けたのは 4 日なので
-    # 判定しない。確かめに使う日（2026-11-30 以降）より前の日なので、確証的分析の結論ではないと書く
+    # 判定しない。確かめに使う日（2026-12-14 以降）より前の日なので、確証的分析の結論ではないと書く
     import hashlib
     report = (out / "report.md").read_text(encoding="utf-8")
     assert hashlib.sha256(csv.read_bytes()).hexdigest() in report
@@ -2407,7 +2407,7 @@ def test_plan_table_judges_only_in_the_main_evaluation():
 
 def test_plan_judgment_lines_say_whether_the_days_are_for_confirmation():
     """report.md の判定（§5）: 主な問い（I − V）と副の問い 4（V − P）の判定の文に、差と区間（丸めで 0 をまたぐかが見えなくならないよう
-    小数第 3 位まで）と比べた日の数を添える。主な問いを先に出す（2026-12-09）。点数を付けた日に、確かめに使う日（2026-11-30 以降に測った日）より前の日が入っていれば、
+    小数第 3 位まで）と比べた日の数を添える。主な問いを先に出す（2026-12-09）。点数を付けた日に、確かめに使う日（2026-12-14 以降に測った日）より前の日が入っていれば、
     確証的分析の結論ではないと書く"""
     import train_rpe_model as trm
     tab = pd.DataFrame([
@@ -2423,10 +2423,10 @@ def test_plan_judgment_lines_say_whether_the_days_are_for_confirmation():
     assert "-1.055〜+0.002" in lines and "比べた日 8 日" in lines
     assert "確証的分析の結論ではない" not in lines
     assert "確証的分析の結論ではない" in "\n".join(trm.plan_judgment_lines(tab, confirm_only=False))
-    days = pd.DataFrame({"subject_id": ["S001"] * 3, "date": ["2026-11-29", "2026-12-02", "2026-12-05"],
+    days = pd.DataFrame({"subject_id": ["S001"] * 3, "date": ["2026-12-13", "2026-12-14", "2027-01-10"],
                          "scored": [False, True, True]})
     assert trm.scored_days_are_confirmatory(days)
-    assert not trm.scored_days_are_confirmatory(days.assign(scored=True))      # 11/29（探索的分析の日）が入る
+    assert not trm.scored_days_are_confirmatory(days.assign(scored=True))      # 12/13（確かめに使わない日）が入る
     assert not trm.scored_days_are_confirmatory(days.assign(scored=False))     # 点数を付けた日が無い
     assert not trm.scored_days_are_confirmatory(days.assign(date=["", "", ""], scored=True))   # 日付が無い
 
@@ -2459,14 +2459,69 @@ def test_plan_table_counts_only_s001():
 
 def test_confirmatory_check_looks_only_at_s001_days():
     """「点数を付けた日がすべて確かめに使う日か」（計画 §0。report.md の判定に添える文）も S001 の日だけで見る（2026-12-10）。
-    協力者に 2026-11-30 より前の日があっても、S001 の点数を付けた日がすべて 11/30 以降なら確かめに使う日。
+    協力者に 2026-12-14 より前の日があっても、S001 の点数を付けた日がすべて 12/14 以降なら確かめに使う日。
     S001 に点数を付けた日が無ければ偽"""
     import train_rpe_model as trm
     days = pd.DataFrame({"subject_id": ["S001", "S001", "S003"],
-                         "date": ["2026-12-12", "2026-12-13", "2026-11-25"], "scored": [True, True, True]})
+                         "date": ["2026-12-14", "2027-01-10", "2026-11-25"], "scored": [True, True, True]})
     assert trm.scored_days_are_confirmatory(days)
     assert not trm.scored_days_are_confirmatory(days.assign(subject_id="S001"))       # 11/25 が S001 の日なら探索的な日が入る
     assert not trm.scored_days_are_confirmatory(days[days["subject_id"] == "S003"])    # S001 の点数を付けた日が無い
+
+
+@pytest.mark.parametrize("day, ok", [("2026-11-30", False), ("2026-12-13", False), ("2026-12-14", True), ("2027-01-10", True)])
+def test_confirmatory_days_start_on_dec14(day, ok):
+    """確かめに使う日の始まりは 2026-12-14（計画 §0。§5 を変えた 12/13 の翌日。2026-12-15 に 11/30 から直した）。
+    11/30・12/13 に点数を付けると確かめの結論ではなく、12/14・1/10（両端）は確かめに使う日。
+    終わり（1/10）より後の日は、§12 の 3 のコマンドの --score-to 2027-01-10 で読み込んだところで外す（下のテスト）"""
+    import train_rpe_model as trm
+    assert trm.PLAN_CONFIRM_FIRST_DAY == "2026-12-14"
+    days = pd.DataFrame({"subject_id": ["S001"], "date": [day], "scored": [True]})
+    assert trm.scored_days_are_confirmatory(days) is ok
+
+
+def test_confirmatory_command_scores_only_dec14_to_jan10(tmp_path):
+    """分析計画 §12 の 3 のコマンド（--score-from 2026-12-14 --score-to 2027-01-10）: 点数を付けるのは 12/14〜1/10 に測った日だけ
+    （両端を含む）。11/30・12/13 に測った日は点数を付けないが、学習には使う（計画 §0・§4）。1/11 に測った日は読み込んだところで外し、
+    学習にも使わない。比べた日の数と判定にも、外した日は入らない。前のコマンド（--score-from 2026-11-30）で回すと、
+    11/30・12/13 にも点数が付き、確証的分析の結論ではないと書く（2026-12-15）"""
+    days = ["2026-10-15", "2026-10-20", "2026-11-20", "2026-11-29", "2026-11-30", "2026-12-13",
+            "2026-12-14", "2026-12-20", "2026-12-28", "2027-01-04", "2027-01-10", "2027-01-11"]
+    df = synthetic_features(seed=3)
+    df = df[df["subject_id"] == "S001"].copy()              # 本人の 12 日（SES001〜SES012）
+    df["date"] = df["session_id"].map({f"SES{i + 1:03d}": d for i, d in enumerate(days)})
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+
+    def run(score_from, out):
+        r = subprocess.run([sys.executable, str(SCRIPT_DIR / "train_rpe_model.py"), "--input", str(csv),
+                            "--output-dir", str(tmp_path / out), "--kmax", "2",
+                            "--score-from", score_from, "--score-to", "2027-01-10"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        o = next((tmp_path / out).iterdir())
+        return (pd.read_csv(o / "predictions.csv"), pd.read_csv(o / "plan_comparisons.csv").fillna(""),
+                (o / "report.md").read_text(encoding="utf-8"))
+
+    pred, pc, report = run("2026-12-14", "models")
+    window = {"SES007", "SES008", "SES009", "SES010", "SES011"}     # 12/14・12/20・12/28・1/04・1/10
+    assert set(pred["session_id"]) == window                       # 11/30・12/13（SES005・006）と 1/11（SES012）は点数なし
+    # 12/14 の日は、それより前のすべての日（11/30・12/13 を含む）で学習する
+    m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES007")]
+    assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-12-14", "rpe"].mean())
+    t = pc[pc["scheme"] == "T_timeseries"].set_index("comparison")
+    assert (t["n_units"] == 5).all()                               # 比べた日は 12/14〜1/10 の 5 日だけ
+    assert t.loc["I − V", "n"] == ((df["session_id"].isin(window)) & (df["rpe"] >= 6)).sum()   # 評価したセットもその 5 日のものだけ
+    assert not t.loc["I − V", "judgment"].startswith("判定しない")   # 5 日あれば判定する（最低 5 日は変えていない）
+    assert "2027-01-10 より後に測った 1 日・7 セットは使わない" in report
+    assert "確証的分析の結論ではない" not in report and "2026-12-14 以降に測った日" in report
+
+    pred, pc, report = run("2026-11-30", "models_old_command")
+    assert set(pred["session_id"]) == window | {"SES005", "SES006"}
+    t = pc[pc["scheme"] == "T_timeseries"].set_index("comparison")
+    assert (t["n_units"] == 7).all()
+    assert t.loc["I − V", "n"] == ((df["session_id"].isin(window | {"SES005", "SES006"})) & (df["rpe"] >= 6)).sum()
+    assert "確証的分析の結論ではない" in report
 
 
 def test_report_records_the_code_version_and_the_input_fingerprint(tmp_path):

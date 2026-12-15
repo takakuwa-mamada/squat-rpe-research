@@ -65,8 +65,8 @@
    時系列に沿った評価で、主な問い I − V は区間の両端が ±0.25（PLAN_EQUIV_MARGIN）の中なら「IMU と同じくらい当たる」、
    そうでなければ「IMU と同じくらいとは言えない」。副の問い 4 の V − P は 95 % 信頼区間と 0（すべて下 →「V の方が当たる」、
    すべて上 →「P の方が当たる」、またぐ →「区別がつかない」）。区間の端は丸める前の値で見る。比べた日が 5 日（PLAN_MIN_DAYS）未満なら判定しない。
-   点数を付けた S001 の日に 2026-11-30（PLAN_CONFIRM_FIRST_DAY。確かめに使う日の始まり）より前の日が入っていれば、
-   report.md に「確証的分析の結論ではない」と書く。
+   点数を付けた S001 の日に 2026-12-14（PLAN_CONFIRM_FIRST_DAY。確かめに使う日の始まり。2026-12-15 に 11/30 から直した）より前の日が
+   入っていれば、report.md に「確証的分析の結論ではない」と書く（11/30〜12/13 に測った日は点数を付けないが、学習には使う。計画 §0・§4）。
    判定に使うのは S001（PLAN_SUBJECT）のセットだけ（計画 §2「RPE を当てる評価は S001 だけ」。協力者の日は、
    ほかの表には出るが判定の表には混ぜない。2026-12-10）
 
@@ -97,7 +97,7 @@
    python scripts\\train_rpe_model.py --input outputs\\features_all.csv --kmax 6
    python scripts\\train_rpe_model.py --train-min-rpe 5 --eval-min-rpe 6   # 既定値
    python scripts\\train_rpe_model.py --n-boot 5000 --seed 0               # 信頼区間の選び直しの回数・乱数の種（既定値）
-   python scripts\\train_rpe_model.py --score-from 2026-11-30 --score-to 2027-01-10   # 点数を付ける日（その日を含む）
+   python scripts\\train_rpe_model.py --score-from 2026-12-14 --score-to 2027-01-10   # 点数を付ける日（その日を含む）
                                        # ↑ 分析計画 §12 の 3 の、確かめの結果を出すコマンド（1/10 までは結果を本人に見せない）
 
  依存: pip install numpy pandas scikit-learn matplotlib joblib
@@ -186,7 +186,7 @@ PLAN_MAIN = " − ".join(PLAN_PAIRS[0])   # 主な問い（"I − V"。2026-12-0
 PLAN_SCHEMES = ["T_timeseries", "A_within"]   # 主 = 時系列に沿った評価、副 = 日を 1 つずつ外す評価（§4）
 PLAN_EQUIV_MARGIN = 0.25    # 主な問い（I − V）で「IMU と同じくらい当たる」と言う幅（§5。2026-12-04 ユーザー「0.25で進めて」）
 PLAN_MIN_DAYS = 5           # 判定に要る、比べた日（両方で予測できた、点数を付けるセットがある日）の最低の数（§5）
-PLAN_CONFIRM_FIRST_DAY = "2026-11-30"   # 確かめに使う日の始まり（§0。この日以降に測った S001 の日）
+PLAN_CONFIRM_FIRST_DAY = "2026-12-14"   # 確かめに使う日の始まり（§0。§5 を変えた 2026-12-13 の翌日。2026-12-15 に 11/30 から直した）
 PLAN_SUBJECT = "S001"       # 判定の表に使う人（§2「RPE を当てる評価は S001 だけ」）。協力者の日は混ぜない（2026-12-10）
 
 # いちばん良いモデル（best.pkl・散布図）と特徴量重要度を、どの評価の成績で選ぶか（前ほど優先。selection_scheme）。
