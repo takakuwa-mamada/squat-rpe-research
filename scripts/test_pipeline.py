@@ -698,21 +698,22 @@ def test_train_runs_end_to_end(tmp_path):
     pred = pd.read_csv(out / "predictions.csv")
     a = pred[pred["scheme"] == "A_within"]
     assert (a["fold"] == a["subject_id"] + "/" + a["session_id"]).all()
-    # RPE 5 未満が無いデータでは「全 RPE」だけで学習。RPE 6 未満も無ければ評価は全セットだけ
+    # 学習・評価の範囲は、入力の RPE にかかわらず両方作る（RPE 5 未満が無いこのデータでも。2026-12-16、監査 A4・D3）
     feats = synthetic_features()
-    assert set(res["train_set"]) == {"all"}
-    assert set(res["eval_set"]) == ({"all", "rpe>=6"} if (feats["rpe"] < 6).any() else {"all"})
+    assert set(res["train_set"]) == {"all", "rpe>=5"}
+    assert set(res["eval_set"]) == {"all", "rpe>=6"}
     # 比べる相手（2026-11-05）: 平均を答えるだけの基準、最後のレップの速度だけ、速度の指標一式 ＋ 回数
     new = {"mean_rpe", "imu_lrv", "imu_vbt", "video_lrv", "video_vbt"}
     assert new <= set(res[res["scheme"] == "A_within"]["condition"])
     b_conds = set(res[res["scheme"] == "B_loso"]["condition"])
     assert {"mean_rpe", "video_lrv", "video_vbt"} <= b_conds and not {"imu_lrv", "imu_vbt"} & b_conds
     # 基準の予測は、そのフォールドの学習データ（本人のほかのセッション）の RPE の平均
-    base = a[(a["condition"] == "mean_rpe") & (a["fold"] == "S001/SES001")]
+    base = a[(a["condition"] == "mean_rpe") & (a["fold"] == "S001/SES001") & (a["train_set"] == "rpe>=5")]
     expect = feats.loc[(feats["subject_id"] == "S001") & (feats["session_id"] != "SES001"), "rpe"].mean()
     assert len(base) == 7 and np.allclose(base["pred"], expect)
     # 合成データでは、速度の指標一式（速度低下を含む）の方が平均を答えるだけより当たる
-    mae = res[(res["scheme"] == "A_within") & (res["eval_set"] == "all")].set_index("condition")["mae"]
+    mae = res[(res["scheme"] == "A_within") & (res["eval_set"] == "all")
+              & (res["train_set"] == "rpe>=5")].set_index("condition")["mae"]
     assert mae["video_vbt"] < mae["mean_rpe"] and mae["imu_vbt"] < mae["mean_rpe"]
     # 基準は最良モデルの候補にしない・保存もしない。条件の意味を report.md に書く
     import joblib
@@ -720,14 +721,15 @@ def test_train_runs_end_to_end(tmp_path):
     assert not (out / "mean_rpe__mean.pkl").exists() and (out / "video_vbt__ridge.pkl").exists()
     report = (out / "report.md").read_text(encoding="utf-8")
     assert "## 条件の説明" in report and "最後のレップの速度だけ" in report
-    # RPE 5 未満のセットが無いデータでは、主結果の学習は全 RPE。保存するモデルも全部で学習し、予測は 1〜10 に収める
-    assert "主結果は「学習: 全 RPE／" in report
+    # RPE 5 未満のセットが無いデータでも、主結果の学習は RPE 5 以上。保存するモデルの予測も 5〜10 に収める（2026-12-16、監査 A4）
+    assert "主結果は「学習: RPE 5 以上／評価: RPE 6 以上」" in report
     best = joblib.load(out / "best.pkl")
-    assert best["train_min_rpe"] is None and best["pred_range"] == [1.0, 10.0]
+    assert best["train_min_rpe"] == 5.0 and best["pred_range"] == [5.0, 10.0]
     # MAE と差の 95 % 信頼区間（日を単位にしたブートストラップ。2026-11-28）: 主結果の各条件（いちばん良いモデル）
     ci = pd.read_csv(out / "mae_ci.csv")
     a_ci = ci[ci["scheme"] == "A_within"].set_index("condition")
-    main_a = res[(res["scheme"] == "A_within") & (res["eval_set"] == a_ci["eval_set"].iloc[0])]
+    main_a = res[(res["scheme"] == "A_within") & (res["eval_set"] == a_ci["eval_set"].iloc[0])
+                 & (res["train_set"] == a_ci["train_set"].iloc[0])]
     best_m = main_a.sort_values("mae").groupby("condition").head(1).set_index("condition")
     assert set(a_ci.index) == set(best_m.index) and np.allclose(a_ci.loc[best_m.index, "mae"], best_m["mae"])
     assert (a_ci["ci_low"] < a_ci["ci_high"]).all()
@@ -748,6 +750,9 @@ def test_train_runs_end_to_end(tmp_path):
     pc = pd.read_csv(out / "plan_comparisons.csv")
     assert list(pc[pc["scheme"] == "T_timeseries"]["comparison"]) == ["I − V", "V − M", "V − C", "F − V", "V − P"]
     assert (pc["wins"] + pc["losses"] + pc["ties"] == pc["n_units"]).all()
+    # 区間は t 分布（判定に使う）と前の版のブートストラップを並べる（分析計画 §5。2026-12-13）
+    assert {"ci_low", "ci_high", "se", "t_crit", "boot_ci_low", "boot_ci_high", "boot_judgment"} <= set(pc.columns)
+    assert "前の版の区間（ブートストラップ）" in report
     assert {"wins", "losses", "ties"} <= set(dci.columns)
     assert "## 分析計画の比べ方" in report and "## T. 時系列に沿った評価" in report
     # 主な問いは I − V（分析計画 §1。2026-12-09 に V − P から入れ替えた）。表の印も I − V に付ける
@@ -1073,10 +1078,11 @@ def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     pred = pd.read_csv(out / "predictions.csv")
     assert set(pred["session_id"]) == {"SES005", "SES006", "SES007", "SES008"}
     assert {"A_within", "T_timeseries"} <= set(pred["scheme"])
-    m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
+    m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")
+             & (pred["train_set"] == "rpe>=5")]
     assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-10-05", "rpe"].mean())
     # 分析計画 §12 の 3（2026-12-04）: report.md にコードの版・入力の SHA-256・引数と、§5 の判定を出す。点数を付けたのは 4 日なので
-    # 判定しない。確かめに使う日（2026-11-30 以降）より前の日なので、確証的分析の結論ではないと書く
+    # 判定しない。確かめに使う日（2026-12-14〜2027-01-10）の外の日なので、確証的分析の結論ではないと書く
     import hashlib
     report = (out / "report.md").read_text(encoding="utf-8")
     assert hashlib.sha256(csv.read_bytes()).hexdigest() in report
@@ -1090,7 +1096,8 @@ def test_train_scores_only_days_in_the_chosen_range(tmp_path):
     # 判定は主な問い（I − V）を先に出す（2026-12-09）
     assert "主な問い（I − V" in report and "副の問い 4（V − P）" in report
     assert report.index("主な問い（I − V") < report.index("副の問い 4（V − P）")
-    a5 = pred[(pred["scheme"] == "A_within") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")]
+    a5 = pred[(pred["scheme"] == "A_within") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES005")
+              & (pred["train_set"] == "rpe>=5")]
     other = df[(df["date"] <= "2026-10-08") & (df["session_id"] != "SES005")]          # 10/09〜10/12 は入れない
     assert len(a5) == 7 and np.allclose(a5["pred"], other["rpe"].mean())
     import joblib
@@ -2407,28 +2414,32 @@ def test_plan_table_judges_only_in_the_main_evaluation():
 
 def test_plan_judgment_lines_say_whether_the_days_are_for_confirmation():
     """report.md の判定（§5）: 主な問い（I − V）と副の問い 4（V − P）の判定の文に、差と区間（丸めで 0 をまたぐかが見えなくならないよう
-    小数第 3 位まで）と比べた日の数を添える。主な問いを先に出す（2026-12-09）。点数を付けた日に、確かめに使う日（2026-11-30 以降に測った日）より前の日が入っていれば、
+    小数第 3 位まで）と比べた日の数を添える。主な問いを先に出す（2026-12-09）。判定は t 分布の区間で、前の版の区間（ブートストラップ）と
+    その区間での判定も並べる（2026-12-13）。点数を付けた日が確かめに使う日（2026-12-14〜2027-01-10）と合わなければ、
     確証的分析の結論ではないと書く"""
     import train_rpe_model as trm
     tab = pd.DataFrame([
         dict(scheme="T_timeseries", comparison="I − V", diff=-0.01, ci_low=-0.11, ci_high=0.10, n_units=9,
-             judgment="IMU と同じくらい当たる"),
+             judgment="IMU と同じくらい当たる", boot_ci_low=-0.08, boot_ci_high=0.07, boot_judgment="IMU と同じくらい当たる"),
         dict(scheme="T_timeseries", comparison="V − P", diff=-0.407, ci_low=-1.055, ci_high=0.0019, n_units=8,
-             judgment="区別がつかない"),
-        dict(scheme="A_within", comparison="V − P", diff=-0.3, ci_low=-0.6, ci_high=-0.1, n_units=9, judgment="")])
+             judgment="区別がつかない", boot_ci_low=-0.9, boot_ci_high=-0.0004, boot_judgment="V の方が当たる"),
+        dict(scheme="A_within", comparison="V − P", diff=-0.3, ci_low=-0.6, ci_high=-0.1, n_units=9, judgment="",
+             boot_ci_low=-0.5, boot_ci_high=-0.2, boot_judgment="")])
     lines = "\n".join(trm.plan_judgment_lines(tab, confirm_only=True))
     assert "主な問い（I − V。区間の両端が ±0.25 の中なら「同じくらい」）: **IMU と同じくらい当たる**" in lines
     assert "副の問い 4（V − P）: **区別がつかない**" in lines
     assert lines.index("主な問い") < lines.index("副の問い 4")
     assert "-1.055〜+0.002" in lines and "比べた日 8 日" in lines
+    assert "前の版の区間 -0.900〜-0.000: V の方が当たる" in lines          # 前の版の区間と判定も並べる
     assert "確証的分析の結論ではない" not in lines
     assert "確証的分析の結論ではない" in "\n".join(trm.plan_judgment_lines(tab, confirm_only=False))
-    days = pd.DataFrame({"subject_id": ["S001"] * 3, "date": ["2026-11-29", "2026-12-02", "2026-12-05"],
+    days = pd.DataFrame({"subject_id": ["S001"] * 3, "date": ["2026-12-13", "2026-12-14", "2027-01-10"],
                          "scored": [False, True, True]})
-    assert trm.scored_days_are_confirmatory(days)
-    assert not trm.scored_days_are_confirmatory(days.assign(scored=True))      # 11/29（探索的分析の日）が入る
-    assert not trm.scored_days_are_confirmatory(days.assign(scored=False))     # 点数を付けた日が無い
-    assert not trm.scored_days_are_confirmatory(days.assign(date=["", "", ""], scored=True))   # 日付が無い
+    win = ("2026-12-14", "2027-01-10")
+    assert trm.scored_days_are_confirmatory(days, *win)
+    assert not trm.scored_days_are_confirmatory(days.assign(scored=True), *win)      # 12/13（§1〜§6 を変えた日）が入る
+    assert not trm.scored_days_are_confirmatory(days.assign(scored=False), *win)     # 点数を付けた日が無い
+    assert not trm.scored_days_are_confirmatory(days.assign(date=["", "", ""], scored=True), *win)   # 日付が無い
 
 
 def test_plan_table_counts_only_s001():
@@ -2459,14 +2470,229 @@ def test_plan_table_counts_only_s001():
 
 def test_confirmatory_check_looks_only_at_s001_days():
     """「点数を付けた日がすべて確かめに使う日か」（計画 §0。report.md の判定に添える文）も S001 の日だけで見る（2026-12-10）。
-    協力者に 2026-11-30 より前の日があっても、S001 の点数を付けた日がすべて 11/30 以降なら確かめに使う日。
+    協力者に確かめに使う日（2026-12-14〜2027-01-10）の外の日があっても、S001 の点数を付けた日がすべて中なら確かめに使う日。
     S001 に点数を付けた日が無ければ偽"""
     import train_rpe_model as trm
     days = pd.DataFrame({"subject_id": ["S001", "S001", "S003"],
-                         "date": ["2026-12-12", "2026-12-13", "2026-11-25"], "scored": [True, True, True]})
-    assert trm.scored_days_are_confirmatory(days)
-    assert not trm.scored_days_are_confirmatory(days.assign(subject_id="S001"))       # 11/25 が S001 の日なら探索的な日が入る
-    assert not trm.scored_days_are_confirmatory(days[days["subject_id"] == "S003"])    # S001 の点数を付けた日が無い
+                         "date": ["2026-12-14", "2026-12-20", "2026-11-25"], "scored": [True, True, True]})
+    win = ("2026-12-14", "2027-01-10")
+    assert trm.scored_days_are_confirmatory(days, *win)
+    assert not trm.scored_days_are_confirmatory(days.assign(subject_id="S001"), *win)       # 11/25 が S001 の日なら探索的な日が入る
+    assert not trm.scored_days_are_confirmatory(days[days["subject_id"] == "S003"], *win)    # S001 の点数を付けた日が無い
+
+
+# ---------------------------------------------------------------------------
+# 分析計画 §5 の区間（2026-12-13）: 日を単位にした t 分布の区間で判定し、前の版の区間（ブートストラップ）と判定も並べる。
+# §12 の 3: 確かめに使う日（2026-12-14〜2027-01-10）の両端を見る。どれも合成データだけ（実データは読まない）
+# ---------------------------------------------------------------------------
+T_975 = {3: 3.182446305284263, 4: 2.7764451051977987}     # 自由度 3・4 の t 分布の 97.5 % 点（表の値）
+
+
+def iv_pred(days: dict, v_only_days: dict | None = None) -> pd.DataFrame:
+    """時系列に沿った評価の I（imu_lrv）と V（video_lrv）の予測。days = {日: [(I の外れ, V の外れ), ...]}。
+    v_only_days の日は V だけが予測した日（両方で予測していないので比べた日に入らない）"""
+    i = boot_pred({d: [a for a, _ in s] for d, s in days.items()}, "imu_lrv").assign(model="linear")
+    v = boot_pred({d: [b for _, b in s] for d, s in (days | (v_only_days or {})).items()},
+                  "video_lrv").assign(model="linear")
+    return pd.concat([i, v]).assign(scheme="T_timeseries", train_set="rpe>=5")
+
+
+UNEQUAL_DAYS = {"SES002": [(1.0, 0.5)],              # 日ごとの外れの差の合計: +0.5（1 セット）
+                "SES003": [(0.4, 0.5)] * 3,          # −0.3（3 セット）
+                "SES004": [(0.7, 0.5)] * 2,          # +0.4（2 セット）
+                "SES005": [(0.55, 0.5)] * 4}         # +0.2（4 セット）
+
+
+def test_day_t_interval_weights_days_by_their_sets():
+    """§5 の式を手で計算した値と比べる。日ごとのセットの数が違う（1・3・2・4）: 差 D = 0.8 ÷ 10 = 0.08（日ごとの差の
+    ただの平均 0.1625 ではない）、u = 0.42・−0.54・0.24・−0.12、Σu² = 0.54、標準誤差 = √(4/3 × 0.54) ÷ 10 = √0.72 ÷ 10、
+    t = 自由度 3 の 97.5 % 点。日が 1 日だけなら区間は出ない"""
+    import train_rpe_model as trm
+    lo, hi, se, t = trm.day_t_interval([0.5, -0.3, 0.4, 0.2], [1, 3, 2, 4])
+    assert se == pytest.approx(np.sqrt(0.72) / 10, rel=1e-12) and t == pytest.approx(T_975[3], rel=1e-9)
+    assert (lo + hi) / 2 == pytest.approx(0.08, abs=1e-12)
+    assert hi - lo == pytest.approx(2 * T_975[3] * np.sqrt(0.72) / 10, rel=1e-9)
+    assert all(np.isnan(x) for x in trm.day_t_interval([0.5], [2]))
+    # 同じ式を、予測の表から（両方で予測したセットだけを、日ごとにまとめて）出しても同じ
+    r = trm.mae_diff_t_ci(*(g for _, g in iv_pred(UNEQUAL_DAYS).groupby("condition", sort=True)))   # imu_lrv − video_lrv
+    assert (r["ci_low"], r["ci_high"], r["se"]) == pytest.approx((lo, hi, se), abs=1e-12)
+
+
+def test_plan_table_judges_with_t_interval_only_from_five_paired_days():
+    """比べた日（両方の当て方で予測できた日）が 4 日なら区間は出すが判定しない。5 日目を足すと判定する。
+    V だけが予測した日は数えない。5 日目（2 セット、差 0）を足すと D = 1/15、u = (13, −15, 8, −2, −4) ÷ 30、
+    標準誤差 = √(5/4 × 478/900) ÷ 12、区間の上の端は 0.255 で +0.25 を超えるので「同じくらいとは言えない」"""
+    import train_rpe_model as trm
+    v_only = {"SES009": [(0.0, 3.0)] * 2}
+    t4 = trm.plan_table(iv_pred(UNEQUAL_DAYS, v_only), "rpe>=5", "rpe>=6", 6.0, n_boot=500, seed=0)
+    r4 = t4[t4["comparison"] == "I − V"].iloc[0]
+    assert (r4["n_units"], r4["n"]) == (4, 10) and r4["diff"] == pytest.approx(0.08)
+    assert r4["se"] == pytest.approx(np.sqrt(0.72) / 10) and r4["t_crit"] == pytest.approx(T_975[3])
+    assert r4["judgment"] == "判定しない（比べた日が 4 日で、5 日未満）" == r4["boot_judgment"]
+    five = UNEQUAL_DAYS | {"SES006": [(0.5, 0.5)] * 2}
+    r5 = trm.plan_table(iv_pred(five, v_only), "rpe>=5", "rpe>=6", 6.0, n_boot=500, seed=0).iloc[0]
+    se = np.sqrt(5 / 4 * 478 / 900) / 12
+    assert (r5["n_units"], r5["n"]) == (5, 12) and r5["diff"] == pytest.approx(1 / 15)
+    assert r5["se"] == pytest.approx(se) and r5["t_crit"] == pytest.approx(T_975[4])
+    assert r5["ci_low"] == pytest.approx(1 / 15 - T_975[4] * se) and r5["ci_high"] == pytest.approx(1 / 15 + T_975[4] * se)
+    assert 0.25 < r5["ci_high"] < 0.26 and r5["judgment"] == "IMU と同じくらいとは言えない"
+
+
+def test_t_interval_and_bootstrap_can_disagree_and_t_decides():
+    """5 日 × 2 セット、日ごとの差（I − V）は +0.24・−0.20・+0.24・−0.20・+0.22。ブートストラップは日を選び直すだけなので、
+    区間はいつも日ごとの差の範囲（−0.20〜+0.24）の中 →（種によらず）±0.25 の中で「同じくらい」。t 分布の区間は
+    0.06 ± 2.776 × 0.1062 = −0.235〜+0.355 で、上の端が +0.25 を超える →「同じくらいとは言えない」。判定は t 分布の区間で出し、
+    前の版の判定も並べる。日を 1 つずつ外す評価（副）には判定を付けない"""
+    import train_rpe_model as trm
+    m = [0.24, -0.20, 0.24, -0.20, 0.22]
+    days = {f"SES{d + 2:03d}": [(0.5 + x, 0.5)] * 2 for d, x in enumerate(m)}
+    pred = iv_pred(days)
+    pred = pd.concat([pred, pred.assign(scheme="A_within")])
+    t = trm.plan_table(pred, "rpe>=5", "rpe>=6", 6.0, n_boot=2000, seed=0).set_index("scheme")
+    r = t.loc["T_timeseries"]
+    assert r["diff"] == pytest.approx(0.06)
+    assert -0.20 - 1e-9 <= r["boot_ci_low"] and r["boot_ci_high"] <= 0.24 + 1e-9
+    assert r["boot_judgment"] == "IMU と同じくらい当たる"
+    se = np.sqrt(5 / 4 * 0.9024) / 10
+    assert r["ci_low"] == pytest.approx(0.06 - T_975[4] * se) and r["ci_high"] == pytest.approx(0.06 + T_975[4] * se)
+    assert r["judgment"] == "IMU と同じくらいとは言えない"
+    assert t.loc["A_within", "judgment"] == "" and t.loc["A_within", "boot_judgment"] == ""
+    assert t.loc["A_within", "ci_high"] == pytest.approx(r["ci_high"])       # 副の評価も同じ区間を出す（判定はしない）
+    # report.md の行にも両方が出る
+    lines = "\n".join(trm.plan_judgment_lines(t.reset_index(), confirm_only=True))
+    assert "**IMU と同じくらいとは言えない**" in lines and "前の版の区間" in lines
+    assert ": IMU と同じくらい当たる" in lines                                  # 前の版の区間での判定
+
+
+def test_plan_judgment_limits_are_strict_and_unrounded():
+    """区間の端は丸める前の値で見る。I − V は ±0.25 ちょうどなら中に入らない（端は含まない）。表示では 0.250 に丸まる
+    +0.2504 も入らない。V − P は上の端が 0 ちょうどなら「区別がつかない」"""
+    import train_rpe_model as trm
+    j = trm.plan_judgment
+    assert j("I − V", -0.25, 0.10, 5) == "IMU と同じくらいとは言えない"
+    assert j("I − V", -0.10, 0.25, 5) == "IMU と同じくらいとは言えない"
+    assert j("I − V", -0.2499999, 0.2499999, 5) == "IMU と同じくらい当たる"
+    assert j("I − V", -0.10, 0.2504, 5) == "IMU と同じくらいとは言えない"
+    assert j("I − V", -0.10, 0.2496, 5) == "IMU と同じくらい当たる"
+    assert j("V − P", -0.9, 0.0, 5) == "区別がつかない" and j("V − P", 0.0, 0.9, 5) == "区別がつかない"
+    assert j("I − V", np.nan, np.nan, 5) == "判定しない（区間が出ない）"
+    assert j("I − V", -0.1, 0.1, 4).startswith("判定しない") and j("I − V", -0.1, 0.1, 5) == "IMU と同じくらい当たる"
+
+
+def test_confirmatory_days_are_checked_at_both_ends():
+    """確かめに使う日は 2026-12-14〜2027-01-10（両端を含む。計画 §0・§12 の 3）。点数を付けた S001 の日がこの中だけで、
+    点数を付ける日の範囲（--score-from / --score-to）がこの両端を含むときだけ、確証的分析の結論として書く"""
+    import train_rpe_model as trm
+    assert (trm.PLAN_CONFIRM_FIRST_DAY, trm.PLAN_CONFIRM_LAST_DAY) == ("2026-12-14", "2027-01-10")
+    df = pd.DataFrame({"subject_id": "S001", "date": ["2026-12-13", "2026-12-14", "2027-01-10", "2027-01-11"]})
+    assert list(trm.mark_scored(df.copy(), "2026-12-14", "2027-01-10")["scored"]) == [False, True, True, False]
+    ok = trm.mark_scored(df.copy(), "2026-12-14", "2027-01-10")
+    f = trm.scored_days_are_confirmatory
+    assert f(ok, "2026-12-14", "2027-01-10")
+    assert not f(ok, "2026-12-15", "2027-01-10")            # 始まりを後にずらすと 12/14 を落としうる
+    assert not f(ok, "2026-12-14", "2027-01-09")            # 締めの日より前で終わる
+    assert not f(ok, "2026-12-14", None)                    # 締めの日が決まっていない
+    assert f(ok, None, "2027-01-10")                        # 始まりを省く（最初から）のは可。中の日だけなら確かめの日
+    late = trm.mark_scored(df.copy(), "2026-12-14", "2027-01-11")
+    assert not f(late, "2026-12-14", "2027-01-11")          # 1/11 が入る
+    early = trm.mark_scored(df.copy(), "2026-12-13", "2027-01-10")
+    assert not f(early, "2026-12-13", "2027-01-10")         # 12/13 が入る
+    assert f(trm.mark_scored(df.iloc[1:3].copy(), "2026-11-30", "2027-01-10"), "2026-11-30", "2027-01-10")   # 11/30〜12/13 に日が無ければ前のコマンドでも同じ
+
+
+def test_train_report_is_confirmatory_only_for_the_whole_window(tmp_path):
+    """評価スクリプトを最後まで回す（合成データ）。S001 の 12 日のうち 6 日が 2026-12-14〜2027-01-10 の中、12/13 と 1/11 が外。
+    §12 の 3 のコマンド（--score-from 2026-12-14 --score-to 2027-01-10）なら確かめの日のすべてで、判定は t 分布の区間で出す。
+    始まりを 12/13 にすると 12/13 の日が入るので、確証的分析の結論ではないと書く"""
+    dates = ["2026-11-20", "2026-11-22", "2026-11-25", "2026-11-29", "2026-12-13", "2026-12-14", "2026-12-18",
+             "2026-12-22", "2026-12-28", "2027-01-03", "2027-01-10", "2027-01-11"]
+    df = synthetic_features(seed=3)
+    df = df[df["subject_id"] == "S001"].copy()
+    df["date"] = df["session_id"].map({f"SES{i + 1:03d}": d for i, d in enumerate(dates)})
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+
+    def run(score_from, name):
+        r = subprocess.run([sys.executable, str(SCRIPT_DIR / "train_rpe_model.py"), "--input", str(csv),
+                            "--output-dir", str(tmp_path / name), "--kmax", "2", "--n-boot", "500",
+                            "--score-from", score_from, "--score-to", "2027-01-10"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        out = next((tmp_path / name).iterdir())
+        return (out / "report.md").read_text(encoding="utf-8"), pd.read_csv(out / "plan_comparisons.csv")
+    report, pc = run("2026-12-14", "ok")
+    assert "確かめに使う日（2026-12-14〜2027-01-10 に測った日。計画 §0）のすべて" in report
+    assert "確証的分析の結論ではない" not in report
+    assert "2027-01-10 より後に測った 1 日・7 セットは使わない" in report
+    iv = pc[(pc["scheme"] == "T_timeseries") & (pc["comparison"] == "I − V")].iloc[0]
+    assert iv["n_units"] == 6 and iv["t_crit"] == pytest.approx(2.570581835636314)    # 自由度 5
+    assert iv["judgment"] == trm_judgment("I − V", iv["ci_low"], iv["ci_high"], 6)
+    assert iv["boot_judgment"] == trm_judgment("I − V", iv["boot_ci_low"], iv["boot_ci_high"], 6)
+    report2, _ = run("2026-12-13", "early")
+    assert "確証的分析の結論ではない" in report2
+
+
+def trm_judgment(*a):
+    import train_rpe_model as trm
+    return trm.plan_judgment(*a)
+
+
+@pytest.mark.parametrize("day, ok", [("2026-11-30", False), ("2026-12-13", False), ("2026-12-14", True), ("2027-01-10", True)])
+def test_confirmatory_days_start_on_dec14(day, ok):
+    """確かめに使う日の始まりは 2026-12-14（計画 §0。§5 を変えた 12/13 の翌日。2026-12-15 に 11/30 から直した）。
+    11/30・12/13 に点数を付けると確かめの結論ではなく、12/14・1/10（両端）は確かめに使う日。
+    終わり（1/10）より後の日は、§12 の 3 のコマンドの --score-to 2027-01-10 で読み込んだところで外す（下のテスト）。
+    5cc167b で両端を見るようになったので、§12 の 3 の範囲（12/14〜1/10）を渡す"""
+    import train_rpe_model as trm
+    assert trm.PLAN_CONFIRM_FIRST_DAY == "2026-12-14"
+    days = pd.DataFrame({"subject_id": ["S001"], "date": [day], "scored": [True]})
+    assert trm.scored_days_are_confirmatory(days, "2026-12-14", "2027-01-10") is ok
+
+
+def test_confirmatory_command_scores_only_dec14_to_jan10(tmp_path):
+    """分析計画 §12 の 3 のコマンド（--score-from 2026-12-14 --score-to 2027-01-10）: 点数を付けるのは 12/14〜1/10 に測った日だけ
+    （両端を含む）。11/30・12/13 に測った日は点数を付けないが、学習には使う（計画 §0・§4）。1/11 に測った日は読み込んだところで外し、
+    学習にも使わない。比べた日の数と判定にも、外した日は入らない。前のコマンド（--score-from 2026-11-30）で回すと、
+    11/30・12/13 にも点数が付き、確証的分析の結論ではないと書く（2026-12-15）"""
+    days = ["2026-10-15", "2026-10-20", "2026-11-20", "2026-11-29", "2026-11-30", "2026-12-13",
+            "2026-12-14", "2026-12-20", "2026-12-28", "2027-01-04", "2027-01-10", "2027-01-11"]
+    df = synthetic_features(seed=3)
+    df = df[df["subject_id"] == "S001"].copy()              # 本人の 12 日（SES001〜SES012）
+    df["date"] = df["session_id"].map({f"SES{i + 1:03d}": d for i, d in enumerate(days)})
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+
+    def run(score_from, out):
+        r = subprocess.run([sys.executable, str(SCRIPT_DIR / "train_rpe_model.py"), "--input", str(csv),
+                            "--output-dir", str(tmp_path / out), "--kmax", "2",
+                            "--score-from", score_from, "--score-to", "2027-01-10"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        o = next((tmp_path / out).iterdir())
+        return (pd.read_csv(o / "predictions.csv"), pd.read_csv(o / "plan_comparisons.csv").fillna(""),
+                (o / "report.md").read_text(encoding="utf-8"))
+
+    pred, pc, report = run("2026-12-14", "models")
+    window = {"SES007", "SES008", "SES009", "SES010", "SES011"}     # 12/14・12/20・12/28・1/04・1/10
+    assert set(pred["session_id"]) == window                       # 11/30・12/13（SES005・006）と 1/11（SES012）は点数なし
+    # 12/14 の日は、それより前のすべての日（11/30・12/13 を含む）で学習する
+    m = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "mean_rpe") & (pred["session_id"] == "SES007")
+             & (pred["train_set"] == "rpe>=5")]
+    assert len(m) == 7 and np.allclose(m["pred"], df.loc[df["date"] < "2026-12-14", "rpe"].mean())
+    t = pc[pc["scheme"] == "T_timeseries"].set_index("comparison")
+    assert (t["n_units"] == 5).all()                               # 比べた日は 12/14〜1/10 の 5 日だけ
+    assert t.loc["I − V", "n"] == ((df["session_id"].isin(window)) & (df["rpe"] >= 6)).sum()   # 評価したセットもその 5 日のものだけ
+    assert not t.loc["I − V", "judgment"].startswith("判定しない")   # 5 日あれば判定する（最低 5 日は変えていない）
+    assert "2027-01-10 より後に測った 1 日・7 セットは使わない" in report
+    assert "確証的分析の結論ではない" not in report
+    assert "確かめに使う日（2026-12-14〜2027-01-10 に測った日。計画 §0）のすべて" in report
+
+    pred, pc, report = run("2026-11-30", "models_old_command")
+    assert set(pred["session_id"]) == window | {"SES005", "SES006"}
+    t = pc[pc["scheme"] == "T_timeseries"].set_index("comparison")
+    assert (t["n_units"] == 7).all()
+    assert t.loc["I − V", "n"] == ((df["session_id"].isin(window | {"SES005", "SES006"})) & (df["rpe"] >= 6)).sum()
+    assert "確証的分析の結論ではない" in report
 
 
 def test_report_records_the_code_version_and_the_input_fingerprint(tmp_path):
@@ -2577,3 +2803,250 @@ def test_compare_video_imu_selects_days_and_names_outputs_by_them():
     assert cv.out_suffix("S001", "2026-11-30", "2027-01-10") == "_S001_20261130-20270110"
     assert cv.out_suffix(None, None, "2027-01-10") == "_all_first-20270110"
     assert cv.out_suffix("S001", None, None) == "" and cv.out_suffix(None, None, None) == ""
+
+
+def test_plan_counts_calendar_days_when_multiple_sessions_are_on_same_day():
+    import train_rpe_model as trm
+    rows = []
+    subjects = ["S001"] * 6
+    dates = ["2026-12-14", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"]
+    for method in ("I", "V"):
+        condition, model = trm.PLAN_METHODS[method]
+        for j, (sid, day) in enumerate(zip(subjects, dates)):
+            session = f"SES{j:03}"
+            rows.append(dict(scheme=trm.PLAN_SCHEMES[0], condition=condition, model=model,
+                             train_set="all", subject_id=sid, session_id=session, set_no=1,
+                             fold=f"{sid}/{session}", analysis_day=day, rpe=7.0, pred=7.0))
+    rows.append(dict(rows[0], scheme="B_loso", analysis_day=None))
+    pred = pd.DataFrame(rows)
+    four = trm.plan_table(pred[pred["analysis_day"] != "2026-12-18"], "all", "all", None, n_boot=50).iloc[0]
+    five = trm.plan_table(pred, "all", "all", None, n_boot=50).iloc[0]
+    assert (four["n"], four["n_units"]) == (5, 4)
+    assert (five["n"], five["n_units"]) == (6, 5)
+    assert four["judgment"] == trm.plan_judgment(trm.PLAN_MAIN, 0, 0, 4)
+    assert five["judgment"] == trm.plan_judgment(trm.PLAN_MAIN, 0, 0, 5)
+
+
+# ---------------------------------------------------------------------------
+# 1/11 の本解析に使う統合候補（exp/confirmatory-integration。2026-12-15）の、社員①（Claude Code）の自己確認。
+# Codex の独立の確認の代わりにはならない。どれも合成データだけ（実データは読まない）
+# ---------------------------------------------------------------------------
+def test_day_t_interval_is_the_textbook_t_interval_when_days_have_equal_sets():
+    """§5 の区間を、別の作り方と突き合わせる。どの日もセットの数が同じ（c）なら、差 D は日ごとの差のただの平均、標準誤差は
+    √(k/(k−1) × Σ(c(d − D))²) ÷ (k c) = 日ごとの差の標準偏差 ÷ √k で、教科書どおりの 1 標本の t 区間（scipy）と同じになる。
+    セットの数が違う 2 日の例は手で計算: 日ごとの外れの差の合計 (2, 0)、セット (1, 3) → D = 0.5、u = (1.5, −1.5)、
+    標準誤差 = √(2/1 × 4.5) ÷ 4 = 0.75、区間 = 0.5 ± t（自由度 1）× 0.75"""
+    import train_rpe_model as trm
+    from scipy import stats
+    rng = np.random.default_rng(42)                     # AGENTS.md の SEED = 42
+    for k in (5, 8, 14):
+        d, c = rng.normal(0.02, 0.15, k), 3             # 日ごとの MAE の差（I − V）と、1 日のセットの数
+        lo, hi, se, t = trm.day_t_interval(d * c, np.full(k, c))
+        assert (lo, hi) == pytest.approx(stats.t.interval(0.95, k - 1, loc=d.mean(), scale=stats.sem(d)), abs=1e-12)
+        assert se == pytest.approx(stats.sem(d), abs=1e-12)
+    lo, hi, se, t = trm.day_t_interval([2.0, 0.0], [1, 3])
+    assert se == pytest.approx(0.75, abs=1e-12) and t == pytest.approx(12.706204736174694, rel=1e-12)
+    assert (lo, hi) == pytest.approx((0.5 - t * 0.75, 0.5 + t * 0.75), abs=1e-12)
+
+
+def test_integration_counts_same_day_once_and_closes_at_jan10_without_score_to(tmp_path):
+    """評価スクリプトを最後まで回す（合成データ）。S001 の 12 セッションのうち、確かめに使う日（12/14〜1/10）の中が 6 セッション・5 日
+    （12/20 に 2 回測った）、外が 12/13 と 1/11 など。
+    - --score-to を付け忘れても（--score-from 2026-12-14 だけ）1/10 で締める。1/11 は点数にも学習にも使わず、確証的分析の結論として書く
+    - 同じ日の 2 回は 1 日に数える。比べた日は 5（セッションの 6 ではない）。report.md の「点数を付けた日」も 5 日
+    - 日を 1 つずつ外す評価（A）で 12/20 の 1 回目を当てるときは、同じ日の 2 回目も学習から外す（平均の RPE で当てる mean_rpe が、
+      12/20 と 1/11 の外のセットの平均になる）
+    - 始まりを 12/20 にすると比べた日は 4 日（12/20・12/28・1/04・1/10。セッションは 5）なので判定しない"""
+    dates = ["2026-10-15", "2026-10-20", "2026-11-20", "2026-11-29", "2026-12-13", "2026-12-14",
+             "2026-12-20", "2026-12-20", "2026-12-28", "2027-01-04", "2027-01-10", "2027-01-11"]
+    df = synthetic_features(seed=3)
+    df = df[df["subject_id"] == "S001"].copy()
+    df["date"] = df["session_id"].map({f"SES{i + 1:03d}": d for i, d in enumerate(dates)})
+    csv = tmp_path / "features_all.csv"
+    df.to_csv(csv, index=False)
+    window = {f"SES{i:03d}" for i in range(6, 12)}                # 12/14〜1/10 の 6 セッション（SES007・008 が 12/20）
+
+    def run(score_from, out):
+        r = subprocess.run([sys.executable, str(SCRIPT_DIR / "train_rpe_model.py"), "--input", str(csv),
+                            "--output-dir", str(tmp_path / out), "--kmax", "2", "--n-boot", "500",
+                            "--score-from", score_from],                  # --score-to は付けない
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        o = next((tmp_path / out).iterdir())
+        return (pd.read_csv(o / "predictions.csv"), pd.read_csv(o / "plan_comparisons.csv").fillna(""),
+                (o / "report.md").read_text(encoding="utf-8"))
+
+    pred, pc, report = run("2026-12-14", "from_dec14")
+    assert "--score-to が無いので、確かめに使う日の終わり（2027-01-10。計画 §0）で締めた。" in report
+    assert "2027-01-10 より後に測った 1 日・7 セットは使わない" in report
+    assert set(pred["session_id"]) == window                       # 1/11（SES012）はどの評価の予測にも無い
+    assert f"2026-12-14〜2027-01-10（その日を含む。5 日・{int(df['session_id'].isin(window).sum())} セット" in report
+    t = pc[pc["scheme"] == "T_timeseries"].set_index("comparison")
+    assert (t["n_units"] == 5).all() and not t.loc["I − V", "judgment"].startswith("判定しない")
+    assert "確証的分析の結論ではない" not in report
+    a = pred[(pred["scheme"] == "A_within") & (pred["condition"] == "mean_rpe") & (pred["train_set"] == "all")
+             & (pred["session_id"] == "SES007")]
+    others = df[(df["date"] != "2026-12-20") & (df["date"] <= "2027-01-10")]
+    assert len(a) and np.allclose(a["pred"], others["rpe"].mean())
+
+    _, pc4, report4 = run("2026-12-20", "from_dec20")
+    t4 = pc4[pc4["scheme"] == "T_timeseries"].set_index("comparison")
+    assert t4.loc["I − V", "n_units"] == 4
+    assert t4.loc["I − V", "judgment"] == "判定しない（比べた日が 4 日で、5 日未満）"
+    assert "確証的分析の結論ではない" in report4                     # 12/14 を落としているので確かめの結論ではない
+
+
+# ---------------------------------------------------------------------------
+# 監査 A4・D3（社員② Codex の独立の確認。2026-12-16）の回帰テスト。合成データだけ（実データは読まない）。
+# 学習・点数の範囲を入力全体（全 ID・全日）の RPE で選んでいたので、ほかの人の RPE で本人の予測の下限と判定が変わり（A4）、
+# RPE 6 以上のセットが無い入力では、点数を付けるセットが 0 でも 5 日分の判定が出た（D3）
+# ---------------------------------------------------------------------------
+PLAN_DAYS = ["2026-12-14", "2026-12-20", "2026-12-24", "2027-01-04", "2027-01-10"]   # 確かめに使う日の中の 5 日
+
+
+def plan_rows(spec) -> pd.DataFrame:
+    """[(人, セッション, 日付, RPE, IMU の最後のレップの速度, 動画の最後のレップの速度), ...] → 評価スクリプトの入力
+    （品質の基準で外れない最小の列。重さ・回数・%1RM はどのセットも同じ）"""
+    d = pd.DataFrame(spec, columns=["subject_id", "session_id", "date", "rpe", "imu_last_rep_mcv_mps", "pose_last_rep_mcv_bl"])
+    d["set_no"] = d.groupby(["subject_id", "session_id"]).cumcount() + 1
+    return d.assign(weight_kg=100.0, reps_completed=5, pct_1rm=0.667, modality="imu+video",
+                    imu_first_rep_mcv_mps=d["imu_last_rep_mcv_mps"], pose_first_rep_mcv_bl=d["pose_last_rep_mcv_bl"])
+
+
+def run_plan(tmp_path, name, df):
+    """§12 の 3 の 1 本目と同じ日付の指定で回す（--kmax・--n-boot は時間を縮めるため。t 区間と判定には効かない）。
+    返すのは予測・計画の表（無ければ None）・report.md"""
+    csv = tmp_path / f"{name}.csv"
+    df.to_csv(csv, index=False)
+    r = subprocess.run([sys.executable, str(SCRIPT_DIR / "train_rpe_model.py"), "--input", str(csv),
+                        "--output-dir", str(tmp_path / name), "--kmax", "2", "--n-boot", "200",
+                        "--score-from", "2026-12-14", "--score-to", "2027-01-10"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    o = next((tmp_path / name).iterdir())
+    pred = pd.read_csv(o / "predictions.csv") if (o / "predictions.csv").exists() else pd.DataFrame()
+    pc = pd.read_csv(o / "plan_comparisons.csv").fillna("") if (o / "plan_comparisons.csv").exists() else None
+    return pred, pc, (o / "report.md").read_text(encoding="utf-8")
+
+
+def test_plan_range_is_fixed_and_other_ids_rpe_does_not_change_s001(tmp_path):
+    """監査 A4: 分析計画の判定は、学習 RPE 5 以上・予測 5〜10・点数 RPE 6 以上（計画 §2）。入力全体に RPE 5 未満が無くても下限は 5 で、
+    ほかの人（S002）の行の RPE（12/13 の 5 か 4、1/11 の 4）で、本人の予測と計画の表は変わらない。
+    例は監査の追加検証と同じ: 期間前に 3 セット（RPE 6・7・8、IMU 0.6・0.5・0.4 m/s、動画 0.30・0.25・0.20）、12/14 は IMU 0.8・動画 0.35・
+    申告 6（直線の当てはめのままなら I = 4、V = 5。5〜10 に収めるので両方 5）、後の 4 日は IMU 0.5・動画 0.25・申告 7"""
+    from scipy import stats
+    s001 = [("S001", "PRE", "2026-11-29", r, i, v) for r, i, v in [(6, 0.6, 0.30), (7, 0.5, 0.25), (8, 0.4, 0.20)]]
+    s001 += [("S001", "W1", PLAN_DAYS[0], 6, 0.8, 0.35)]
+    s001 += [("S001", f"W{k}", d, 7, 0.5, 0.25) for k, d in enumerate(PLAN_DAYS[1:], start=2)]
+    others = {"alone": [], "s002_rpe5": [("S002", "X1", "2026-12-13", 5, 0.5, 0.25)],
+              "s002_rpe4": [("S002", "X1", "2026-12-13", 4, 0.5, 0.25)],
+              "s002_late4": [("S002", "X1", "2027-01-11", 4, 0.5, 0.25)]}
+    plans = {}
+    for name, rows in others.items():
+        pred, plans[name], _ = run_plan(tmp_path, name, plan_rows(s001 + rows))
+        first = pred[(pred["scheme"] == "T_timeseries") & (pred["condition"] == "imu_lrv")
+                     & (pred["subject_id"] == "S001") & (pred["analysis_day"] == PLAN_DAYS[0])]
+        # 判定に使う RPE 5 以上は 5 に収める。全 RPE の参考の予測は下限 1 のまま（判定には使わない）
+        assert first.set_index("train_set")["pred"].to_dict() == pytest.approx({"all": 4.0, "rpe>=5": 5.0}), name
+    for name in others:
+        assert plans[name].equals(plans["alone"]), name
+    t = plans["alone"].set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
+    assert (t["train_set"], t["eval_set"], t["n"], t["n_units"]) == ("rpe>=5", "rpe>=6", 5, 5)
+    # 計画の文（§2・§5）だけからの計算（評価スクリプトを使わない）: 日ごとに、前の日の RPE 5 以上で直線を当てはめ、5〜10 に収める
+    rows = pd.DataFrame(s001, columns=["sid", "ses", "date", "rpe", "i", "v"])
+    diffs = []
+    for day in PLAN_DAYS:
+        tr, te = rows[(rows["date"] < day) & (rows["rpe"] >= 5)], rows[rows["date"] == day].iloc[0]
+        p = {c: float(np.clip(np.polyval(np.polyfit(tr[c], tr["rpe"], 1), te[c]), 5, 10)) for c in ("i", "v")}
+        diffs.append(abs(p["i"] - te["rpe"]) - abs(p["v"] - te["rpe"]))
+    d, half = np.mean(diffs), stats.t.ppf(0.975, 4) * stats.sem(diffs)   # 1 日 1 セットなら §5 の標準誤差 = 日ごとの差の標準誤差
+    assert (t["diff"], t["ci_low"], t["ci_high"]) == pytest.approx((d, d - half, d + half), abs=1e-9)
+    assert t["judgment"] == "IMU と同じくらい当たる"
+
+
+def test_plan_gives_no_judgment_without_scored_sets_and_skips_rpe5_only_days(tmp_path):
+    """監査 D3: 点数を付けるのは本人（S001）の RPE 6 以上のセットだけで、比べた日はそのセットがある日（計画 §2・§5）。
+    - 全行 RPE 5（点数を付けるセットが 0）なら判定を出さない。ほかの人の 12/13 の行が RPE 6 でも同じ
+    - RPE 5 だけの日は比べた日に数えない。RPE 5 と 6 がある日は、RPE 6 のセットだけに点数を付ける"""
+    low = [("S001", "PRE", "2026-11-29", 5, 0.6 - 0.05 * k, 0.30 - 0.02 * k) for k in range(3)]
+    low += [("S001", f"W{k}", d, 5, 0.55 - 0.03 * k, 0.27 - 0.01 * k) for k, d in enumerate(PLAN_DAYS, start=1)]
+    for name, rows in {"all_rpe5": low, "s002_rpe6": low + [("S002", "X1", "2026-12-13", 6, 0.5, 0.25)]}.items():
+        _, pc, report = run_plan(tmp_path, name, plan_rows(rows))
+        assert pc is None or not (pc["comparison"] == "I − V").any(), name
+        assert "### 判定" not in report and "IMU と同じくらい当たる" not in report, name
+    # 12/14・12/24 は RPE 5 だけ、1/10 は RPE 5 と 6。RPE 6 以上がある日は 12/18・12/20・12/28・1/04・1/10 の 5 日
+    mixed = [("S001", "PRE", "2026-11-29", r, i, v) for r, i, v in [(6, 0.6, 0.30), (7, 0.5, 0.25), (8, 0.4, 0.20)]]
+    mixed += [("S001", f"W{k}", d, r, i, v) for k, (d, r, i, v) in enumerate([
+        ("2026-12-14", 5, 0.70, 0.34), ("2026-12-18", 6, 0.62, 0.31), ("2026-12-20", 7, 0.52, 0.26),
+        ("2026-12-24", 5, 0.72, 0.35), ("2026-12-28", 7, 0.49, 0.24), ("2027-01-04", 8, 0.41, 0.21)], start=1)]
+    mixed += [("S001", "W7", "2027-01-10", 5, 0.71, 0.35), ("S001", "W7", "2027-01-10", 6, 0.60, 0.29)]
+    _, pc, _ = run_plan(tmp_path, "mixed", plan_rows(mixed))
+    t = pc.set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
+    assert (t["n"], t["n_units"]) == (5, 5)              # RPE 5 の 3 セット（12/14・12/24・1/10）は点数にも日の数にも入らない
+    assert not t["judgment"].startswith("判定しない")
+
+
+# ---------------------------------------------------------------------------
+# 社員② Codex の再監査（2026-12-16）の回帰テスト。合成データだけ。両方で予測したセットが 0 件の組があると、
+# report.md の計画の表で ±1 以内の件数（率 NaN × 0 件）を整数にするところで止まった（ValueError。終了コード 1、report.md なし）
+# ---------------------------------------------------------------------------
+PRE3 = [("S001", "PRE", "2026-11-29", r, i, v) for r, i, v in [(6, 0.6, 0.30), (7, 0.5, 0.25), (8, 0.4, 0.20)]]   # RPE = 12 − 10 × IMU = 12 − 20 × 動画
+
+
+def plan_report_rows(report: str, comparison: str) -> list:
+    """report.md の計画の表（時系列に沿った評価・日を外す評価）で、その比べ方の行のセル"""
+    return [[c.strip() for c in s.strip().strip("|").split("|")] for s in report.splitlines()
+            if s.startswith(f"| {comparison}")]
+
+
+def test_plan_report_finishes_when_no_set_is_predicted_by_both(tmp_path):
+    """共通 0 ペア: 12/14 の 1 セット目は IMU だけ、2 セット目は動画だけ。I にも V にも予測はあるが、同じセットが無いので
+    I − V は 0 セット・0 日で判定しない。±1 以内の率は 0 % ではなく出せないので「対象 0 件のため集計なし」と書き、report.md を最後まで書く"""
+    rows = PRE3 + [("S001", "W1", PLAN_DAYS[0], 6, 0.55, np.nan), ("S001", "W1", PLAN_DAYS[0], 8, np.nan, 0.27)]
+    pred, pc, report = run_plan(tmp_path, "zero", plan_rows(rows))
+    t = pred[(pred["scheme"] == "T_timeseries") & (pred["train_set"] == "rpe>=5")]
+    assert set(t.loc[t["condition"] == "imu_lrv", "set_no"]) == {1} and set(t.loc[t["condition"] == "video_lrv", "set_no"]) == {2}
+    t = pc.set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
+    assert (t["n"], t["n_units"], t["judgment"]) == (0, 0, "判定しない（比べた日が 0 日で、5 日未満）")
+    iv = plan_report_rows(report, "I − V")
+    assert len(iv) == 1 and iv[0][3] == "対象 0 件のため集計なし" and iv[0][5:8] == ["—", "—", "—"]   # 差 ／ 前の版の区間・MAE・±1 以内
+    assert "**判定しない（比べた日が 0 日で、5 日未満）**（対象 0 件のため集計なし）" in report
+    assert "nan" not in report.lower()                   # 参考の MAE の区間の表の I と V の差も、nan と書かない
+
+
+def test_plan_report_counts_one_common_set(tmp_path):
+    """1 ペア: 上の 2 セット目に IMU を戻すと、I − V は 1 セット・1 日（判定しない）。±1 以内は件数のまま
+    （申告 8 に対して I = 12 − 10 × 0.44 = 7.6 は ±1 以内、V = 12 − 20 × 0.27 = 6.6 は外れ）"""
+    rows = PRE3 + [("S001", "W1", PLAN_DAYS[0], 6, 0.55, np.nan), ("S001", "W1", PLAN_DAYS[0], 8, 0.44, 0.27)]
+    _, pc, report = run_plan(tmp_path, "one", plan_rows(rows))
+    t = pc.set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
+    assert (t["n"], t["n_units"], t["judgment"]) == (1, 1, "判定しない（比べた日が 1 日で、5 日未満）")
+    iv = plan_report_rows(report, "I − V")
+    assert len(iv) == 1 and iv[0][3] == "-1.00" and iv[0][6:8] == ["0.40 / 1.40", "1/1 / 0/1"]
+    assert "集計なし" not in report
+
+
+def test_plan_report_keeps_main_comparison_when_a_secondary_has_no_common_set(tmp_path):
+    """主比較成立・副比較 0 ペア: I − V は 5 日・5 セットで判定できる。P（前回の申告から当てる）は重さのあるセットしか当てず、
+    重さがあるのは動画の無い 12/14 の 1 セット目だけなので、V − P は 0 セット。V − P は集計なし・判定しないで、I − V の行と判定はそのまま。
+    対照: 12/14 の 2 セット目に重さを戻すと V − P は 1 セットになり、I − V の行は同じ"""
+    rows = PRE3 + [("S001", "W1", PLAN_DAYS[0], 7, 0.50, np.nan)]
+    rows += [("S001", f"W{k}", d, r, i, v) for k, (d, r, i, v) in enumerate(zip(
+        PLAN_DAYS, [7, 8, 6, 7, 8], [0.50, 0.42, 0.58, 0.49, 0.41], [0.26, 0.20, 0.31, 0.24, 0.21]), start=1)]
+    gap = plan_rows(rows)
+    gap.loc[(gap["date"] >= PLAN_DAYS[0]) & gap["pose_last_rep_mcv_bl"].notna(), "weight_kg"] = np.nan
+    pair = gap.copy()
+    pair.loc[(pair["session_id"] == "W1") & (pair["set_no"] == 2), "weight_kg"] = 100.0
+    out = {name: run_plan(tmp_path, name, df) for name, df in {"gap": gap, "pair": pair}.items()}
+    pc = {name: o[1].set_index(["scheme", "comparison"]) for name, o in out.items()}
+    assert [pc[name].loc[("T_timeseries", "V − P"), "n"] for name in pc] == [0, 1]
+    iv = {name: pc[name].xs("I − V", level="comparison") for name in pc}
+    assert iv["gap"].to_dict() == iv["pair"].to_dict()    # 値で比べる（V − P の行の空欄で、列の型だけが変わる）
+    main = iv["gap"].loc["T_timeseries"]
+    assert (main["n"], main["n_units"]) == (5, 5) and not main["judgment"].startswith("判定しない")
+    report = out["gap"][2]
+    assert f"**{main['judgment']}**" in report            # 主な問いの判定は出る
+    vp = plan_report_rows(report, "V − P")
+    assert len(vp) == 1 and vp[0][3] == "対象 0 件のため集計なし"
+    assert "**判定しない（比べた日が 0 日で、5 日未満）**（対象 0 件のため集計なし）" in report
+    assert "nan" not in report.lower()
