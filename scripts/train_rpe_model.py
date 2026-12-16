@@ -46,12 +46,16 @@
      数字の違い（3 か 4 か）に意味がないので、学習に使わない。4 にまとめる・「4 以下」という情報として使う、も試したが
      当たり方は良くならなかった（8 日・28 セット、参考値）。結果を見て選び直さない（この範囲で固定する）
    ※ テストに使うセットはどちらも同じなので、MAE をそのまま比べられる
-   ※ RPE 5 未満のセットが 1 つも無いときは all だけ（それが主結果）
+   ※ RPE 5 未満のセットが 1 つも無い入力でも、両方を作る（主結果は rpe>=5。2026-12-16、監査 A4。それまでは all だけになり、
+     予測の下限が 1 になっていた。入力全体を見ていたので、ほかの人の RPE 4 が 1 行あるかで本人の予測と判定が変わった）
    ※ rpe>=5 で学習したモデルは 5 未満を予測しない（予測を 5〜10 に収める。5 と出たら「5 以下」の意味）
  評価の範囲:
    all       テストの全セット
    rpe>=6    RPE 6 以上のセットだけ（実際にトレーニングで使う範囲。主結果。--eval-min-rpe で変更）
    ※ RPE 5 以下は申告がぶれやすい（限界から遠いほど RIR の見積もりがずれる）ため、主結果から外す
+   ※ 入力の RPE がどうでも、両方を作る（主結果は rpe>=6。RPE 6 以上のセットが無ければ主結果も判定も出ない。2026-12-16、監査 D3。
+     それまでは RPE 6 以上が 1 つも無い入力で全セットに点数を付け、点数を付けるセットが 0 でも 5 日分の判定が出た）
+   ※ 全 RPE で学習・全セットで評価した結果は参考（探索）。分析計画の判定には使わない
  学習に使えないセット（データの欠け・レップの取り違え）:
    IMU が使えないセットは IMU を使う条件から、動画が使えないセットは動画を使う条件から外す
    （学習にもテストにも使わない。context の条件には残る）。基準は quality_checks.py（品質レポートと同じ）。
@@ -1095,17 +1099,12 @@ def main():
     conds = build_conditions(df, args.with_context)
     log = Log()
 
-    # 学習データの範囲（全 RPE ／ RPE 5 以上だけ）と評価の範囲（全セット ／ RPE 6 以上）
-    train_sets = {"all": None}
-    if (df["rpe"] < args.train_min_rpe).any():
-        train_sets[f"rpe>={args.train_min_rpe:g}"] = args.train_min_rpe
-    else:
-        log.add(f"学習データの範囲の比較: RPE {args.train_min_rpe:g} 未満のセットが無いので「全 RPE」だけで学習")
-    eval_sets = {"all": None}
-    if (df["rpe"] < args.eval_min_rpe).any() and (df["rpe"] >= args.eval_min_rpe).any():
-        eval_sets[f"rpe>={args.eval_min_rpe:g}"] = args.eval_min_rpe
-    main_eval = list(eval_sets)[-1]          # RPE 6 以上があればそれ、無ければ全セット
-    # 主結果の学習の範囲: RPE 5 以上だけ（RPE 5 未満のセットが無いデータでは全 RPE）。2026-11-17 に全 RPE から変えた
+    # 学習データの範囲（全 RPE ／ RPE 5 以上だけ）と評価の範囲（全セット ／ RPE 6 以上）。入力の RPE にかかわらず両方を作り、
+    # 主結果と分析計画の判定はいつも後ろの方（計画 §2。入力全体の RPE で選ぶと、ほかの人の RPE で本人の判定が変わる。2026-12-16、監査 A4・D3）
+    train_sets = {"all": None, f"rpe>={args.train_min_rpe:g}": args.train_min_rpe}
+    eval_sets = {"all": None, f"rpe>={args.eval_min_rpe:g}": args.eval_min_rpe}
+    main_eval = list(eval_sets)[-1]          # RPE 6 以上
+    # 主結果の学習の範囲: RPE 5 以上だけ。2026-11-17 に全 RPE から変えた
     main_train = list(train_sets)[-1]
     main_tmin = train_sets[main_train]
     print(f"[範囲] 学習: {', '.join(label_train(t) for t in train_sets)}　"
@@ -1136,7 +1135,7 @@ def main():
     if not curves.empty:
         curves.to_csv(out_dir / "curves.csv", index=False, encoding="utf-8-sig")
 
-    # 主結果（図・保存モデル・表）: 学習 = RPE 5 以上だけ（無ければ全 RPE）、評価 = RPE 6 以上（無ければ全セット）
+    # 主結果（図・保存モデル・表）: 学習 = RPE 5 以上だけ、評価 = RPE 6 以上（RPE 6 以上のセットが無ければ主結果は空）
     def main_view(t: pd.DataFrame) -> pd.DataFrame:
         if t.empty:
             return t
@@ -1321,7 +1320,9 @@ def main():
     # 学習データの範囲 × 評価の範囲（各条件で、主結果がいちばん良いモデル）
     if not res.empty and (len(train_sets) > 1 or len(eval_sets) > 1):
         lines += ["## 学習データの範囲の比較（RPE 5 未満の軽いセットを学習に入れるか）", "",
-                  "セルは MAE / ±1 RPE 以内率（n）。テストに使うセットはどちらの学習でも同じ。", ""]
+                  "セルは MAE / ±1 RPE 以内率（n）。テストに使うセットはどちらの学習でも同じ。"
+                  f"分析計画の判定は「学習 {label_train(main_train)} → 評価 {label_eval(main_eval)}」の組だけで、"
+                  "ほかの列（全 RPE で学習したもの・全セットで評価したもの）は参考。", ""]
         for sch, t in titles.items():
             r = res[res["scheme"] == sch]
             if r.empty or res_main.empty:
