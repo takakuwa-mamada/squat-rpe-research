@@ -2984,3 +2984,69 @@ def test_plan_gives_no_judgment_without_scored_sets_and_skips_rpe5_only_days(tmp
     t = pc.set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
     assert (t["n"], t["n_units"]) == (5, 5)              # RPE 5 の 3 セット（12/14・12/24・1/10）は点数にも日の数にも入らない
     assert not t["judgment"].startswith("判定しない")
+
+
+# ---------------------------------------------------------------------------
+# 社員② Codex の再監査（2026-12-16）の回帰テスト。合成データだけ。両方で予測したセットが 0 件の組があると、
+# report.md の計画の表で ±1 以内の件数（率 NaN × 0 件）を整数にするところで止まった（ValueError。終了コード 1、report.md なし）
+# ---------------------------------------------------------------------------
+PRE3 = [("S001", "PRE", "2026-11-29", r, i, v) for r, i, v in [(6, 0.6, 0.30), (7, 0.5, 0.25), (8, 0.4, 0.20)]]   # RPE = 12 − 10 × IMU = 12 − 20 × 動画
+
+
+def plan_report_rows(report: str, comparison: str) -> list:
+    """report.md の計画の表（時系列に沿った評価・日を外す評価）で、その比べ方の行のセル"""
+    return [[c.strip() for c in s.strip().strip("|").split("|")] for s in report.splitlines()
+            if s.startswith(f"| {comparison}")]
+
+
+def test_plan_report_finishes_when_no_set_is_predicted_by_both(tmp_path):
+    """共通 0 ペア: 12/14 の 1 セット目は IMU だけ、2 セット目は動画だけ。I にも V にも予測はあるが、同じセットが無いので
+    I − V は 0 セット・0 日で判定しない。±1 以内の率は 0 % ではなく出せないので「対象 0 件のため集計なし」と書き、report.md を最後まで書く"""
+    rows = PRE3 + [("S001", "W1", PLAN_DAYS[0], 6, 0.55, np.nan), ("S001", "W1", PLAN_DAYS[0], 8, np.nan, 0.27)]
+    pred, pc, report = run_plan(tmp_path, "zero", plan_rows(rows))
+    t = pred[(pred["scheme"] == "T_timeseries") & (pred["train_set"] == "rpe>=5")]
+    assert set(t.loc[t["condition"] == "imu_lrv", "set_no"]) == {1} and set(t.loc[t["condition"] == "video_lrv", "set_no"]) == {2}
+    t = pc.set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
+    assert (t["n"], t["n_units"], t["judgment"]) == (0, 0, "判定しない（比べた日が 0 日で、5 日未満）")
+    iv = plan_report_rows(report, "I − V")
+    assert len(iv) == 1 and iv[0][3] == "対象 0 件のため集計なし" and iv[0][5:8] == ["—", "—", "—"]   # 差 ／ 前の版の区間・MAE・±1 以内
+    assert "**判定しない（比べた日が 0 日で、5 日未満）**（対象 0 件のため集計なし）" in report
+    assert "nan" not in report.lower()                   # 参考の MAE の区間の表の I と V の差も、nan と書かない
+
+
+def test_plan_report_counts_one_common_set(tmp_path):
+    """1 ペア: 上の 2 セット目に IMU を戻すと、I − V は 1 セット・1 日（判定しない）。±1 以内は件数のまま
+    （申告 8 に対して I = 12 − 10 × 0.44 = 7.6 は ±1 以内、V = 12 − 20 × 0.27 = 6.6 は外れ）"""
+    rows = PRE3 + [("S001", "W1", PLAN_DAYS[0], 6, 0.55, np.nan), ("S001", "W1", PLAN_DAYS[0], 8, 0.44, 0.27)]
+    _, pc, report = run_plan(tmp_path, "one", plan_rows(rows))
+    t = pc.set_index(["scheme", "comparison"]).loc[("T_timeseries", "I − V")]
+    assert (t["n"], t["n_units"], t["judgment"]) == (1, 1, "判定しない（比べた日が 1 日で、5 日未満）")
+    iv = plan_report_rows(report, "I − V")
+    assert len(iv) == 1 and iv[0][3] == "-1.00" and iv[0][6:8] == ["0.40 / 1.40", "1/1 / 0/1"]
+    assert "集計なし" not in report
+
+
+def test_plan_report_keeps_main_comparison_when_a_secondary_has_no_common_set(tmp_path):
+    """主比較成立・副比較 0 ペア: I − V は 5 日・5 セットで判定できる。P（前回の申告から当てる）は重さのあるセットしか当てず、
+    重さがあるのは動画の無い 12/14 の 1 セット目だけなので、V − P は 0 セット。V − P は集計なし・判定しないで、I − V の行と判定はそのまま。
+    対照: 12/14 の 2 セット目に重さを戻すと V − P は 1 セットになり、I − V の行は同じ"""
+    rows = PRE3 + [("S001", "W1", PLAN_DAYS[0], 7, 0.50, np.nan)]
+    rows += [("S001", f"W{k}", d, r, i, v) for k, (d, r, i, v) in enumerate(zip(
+        PLAN_DAYS, [7, 8, 6, 7, 8], [0.50, 0.42, 0.58, 0.49, 0.41], [0.26, 0.20, 0.31, 0.24, 0.21]), start=1)]
+    gap = plan_rows(rows)
+    gap.loc[(gap["date"] >= PLAN_DAYS[0]) & gap["pose_last_rep_mcv_bl"].notna(), "weight_kg"] = np.nan
+    pair = gap.copy()
+    pair.loc[(pair["session_id"] == "W1") & (pair["set_no"] == 2), "weight_kg"] = 100.0
+    out = {name: run_plan(tmp_path, name, df) for name, df in {"gap": gap, "pair": pair}.items()}
+    pc = {name: o[1].set_index(["scheme", "comparison"]) for name, o in out.items()}
+    assert [pc[name].loc[("T_timeseries", "V − P"), "n"] for name in pc] == [0, 1]
+    iv = {name: pc[name].xs("I − V", level="comparison") for name in pc}
+    assert iv["gap"].to_dict() == iv["pair"].to_dict()    # 値で比べる（V − P の行の空欄で、列の型だけが変わる）
+    main = iv["gap"].loc["T_timeseries"]
+    assert (main["n"], main["n_units"]) == (5, 5) and not main["judgment"].startswith("判定しない")
+    report = out["gap"][2]
+    assert f"**{main['judgment']}**" in report            # 主な問いの判定は出る
+    vp = plan_report_rows(report, "V − P")
+    assert len(vp) == 1 and vp[0][3] == "対象 0 件のため集計なし"
+    assert "**判定しない（比べた日が 0 日で、5 日未満）**（対象 0 件のため集計なし）" in report
+    assert "nan" not in report.lower()

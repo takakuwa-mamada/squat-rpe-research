@@ -758,6 +758,9 @@ def plan_judgment_lines(plan_tab: pd.DataFrame, confirm_only: bool) -> list:
              "判定は日を単位にした t 分布の 95 % 信頼区間（自由度 = 比べた日 − 1）の、丸める前の両端で出した。"
              "かっこの後ろは前の版の区間（日を単位にしたブートストラップ）と、その区間で判定した結果（計画 §5・§7。判定には使わない）。", ""]
     for x in r.itertuples():
+        if not x.n_units:      # 比べた日が 0 = 両方で予測したセットが無い（差も区間も出せない。2026-12-16、社員② の再監査）
+            lines.append(f"- {names[x.comparison]}: **{x.judgment}**（対象 0 件のため集計なし）")
+            continue
         lines.append(f"- {names[x.comparison]}: **{x.judgment}**（差 {x.diff:+.3f}、95 % 信頼区間 {ci(x.ci_low, x.ci_high)}、"
                      f"比べた日 {int(x.n_units)} 日）。前の版の区間 {ci(x.boot_ci_low, x.boot_ci_high)}: {x.boot_judgment}")
     lines.append("")
@@ -1284,10 +1287,14 @@ def main():
                 "前の版の区間（ブートストラップ）": [fmt_ci(*v, signed=True)
                                           for v in zip(r["diff"], r["boot_ci_low"], r["boot_ci_high"])],
                 "MAE（左 / 右）": [f"{x:.2f} / {y:.2f}" for x, y in zip(r["mae"], r["ref_mae"])],
-                "±1 以内（左 / 右）": [f"{round(x * n)}/{n} / {round(y * n)}/{n}"
+                "±1 以内（左 / 右）": [f"{round(x * n)}/{n} / {round(y * n)}/{n}" if n else "—"
                                      for x, y, n in zip(r["hit10"], r["ref_hit10"], r["n"])],
                 "日ごとの勝ち負け（左が小さい・大きい・同じ）": [f"{win}・{lose}・{tie}" for win, lose, tie
                                                       in zip(r["wins"], r["losses"], r["ties"])]})
+            # 両方で予測したセットが無い組は、差・MAE・率が出せない（率を 0 % としない。2026-12-16、社員② の再監査）
+            zero = (r["n"] == 0).to_numpy()
+            tab.loc[zero, "差（95 % 信頼区間）"] = "対象 0 件のため集計なし"
+            tab.loc[zero, ["前の版の区間（ブートストラップ）", "MAE（左 / 右）"]] = "—"
             role = "主" if sch == PLAN_SCHEMES[0] else "副"
             lines += [f"### {titles[sch]}（{role}）", "", md_table(tab), ""]
     # MAE と差の 95 % 信頼区間（2026-11-28）
@@ -1310,7 +1317,7 @@ def main():
                                 "n": r["n"].to_numpy(), f"{unit}の数": r["n_units"].to_numpy(),
                                 "MAE（95 % 信頼区間）": [fmt_ci(*v) for v in zip(r["mae"], r["ci_low"], r["ci_high"])]})
             for ref in ([c for c in CI_REFS if c in set(r["condition"])] if not d.empty else []):
-                cell = {x.condition: fmt_ci(x.diff, x.ci_low, x.ci_high, signed=True)
+                cell = {x.condition: fmt_ci(x.diff, x.ci_low, x.ci_high, signed=True) if x.n else "対象 0 件のため集計なし"
                         for x in d[d["ref_condition"] == ref].itertuples()}
                 tab[f"− {ref}"] = [cell.get(c, "—") for c in tab["condition"]]
             lines += [f"### {t}（{unit}を単位に選び直す）", "", md_table(tab), ""]
